@@ -75,9 +75,11 @@ heartbeat, stdout ends with exactly ONE JSON line):
 python3 <runner> run --brief <brief.md> [--repo <path>]... [--check "<cmd>"]...
 ```
 
-Defaults: reasoning effort `high`, `--on-limit return`, permission mode
-`yolo`, repo = the git repo containing the current directory. Repeat
-`--repo` per repo for multi-repo tasks; repeat `--check` for commands run
+Defaults: model `GLM-5.4` (`--model GLM-5.3` or `GLM-5.3-Flash` for the
+other models on the coding plan), reasoning effort `high`, `--on-limit
+return`, permission mode `yolo`, repo = the git repo containing the current
+directory. Repeat `--repo` per repo for multi-repo tasks; repeat `--check`
+for commands run
 in the worktree(s) after GLM finishes (prefix `<repo>:<cmd>` to scope one;
 a failed check never changes the outcome - it is reported for your
 review). `--setup "<cmd>"` runs before GLM (e.g. an offline install) and a
@@ -96,8 +98,12 @@ Read the last stdout line as JSON and branch on `outcome`:
 - `rate-limited` - the z.ai quota refused the run (pre-check) or the
   limit hit mid-run. Tell the human the reset time (`quota.resets`) and
   offer `resume <run-id>` later. NEVER retry in a loop.
-- `timeout` / `failed` / `refused` / `interrupted` - report `error`; fix
-  the cause (brief, environment, quota) and re-run.
+- `refused` because the model "is not in the ZCode provider catalog" -
+  that device's catalog predates GLM-5.4 (the error names its revision);
+  nothing was edited or spent. Tell the human to start the ZCode desktop
+  app once so it refreshes the catalog, or re-run with `--model GLM-5.3`.
+- `timeout` / `failed` / other `refused` / `interrupted` - report `error`;
+  fix the cause (brief, environment, quota) and re-run.
 - `locked` - another delegate run holds the shared zcode config; wait for
   it.
 

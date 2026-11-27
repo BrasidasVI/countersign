@@ -77,19 +77,22 @@ if prompt_text is not None and os.environ.get("CS_STUB_RECORD_PROMPT"):
 
 def _write_rollout(session_id: str) -> None:
     """The real CLI records every model call under ~/.zcode/cli/rollout;
-    mirror that so the runner's model_served lookup works in tests."""
+    mirror that so the runner's model_served lookup works in tests. What
+    served the call is whatever the catalog selection names - the runner
+    sets that mid-run - so the record follows it (default GLM-5.4)."""
     try:
         roll = Path.home() / ".zcode" / "cli" / "rollout"
         roll.mkdir(parents=True, exist_ok=True)
-        eff = None
+        model_id, eff = "GLM-5.4", None
         try:
             pc = json.loads((Path.home() / ".zcode" / "v2" /
                              "provider_config.json").read_text(encoding="utf-8"))
             sel = (pc.get("config") or {}).get("defaultModelSelection") or {}
+            model_id = sel.get("modelId") or model_id
             eff = ((sel.get("options") or {}).get("reasoningLevel"))
         except (OSError, ValueError):
             pass
-        rec = {"sessionId": session_id, "model": {"modelId": "GLM-5.3"},
+        rec = {"sessionId": session_id, "model": {"modelId": model_id},
                "request": {"body": {"output_config": {"effort": eff}}}}
         with open(roll / "model-io-stub.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")

@@ -587,3 +587,43 @@ run carries no usage, every field is `null` per the plan.
   those paths), so other changes, staged or not, are left alone. Test: W1 writes an unrelated file
   in the caller's tree before verify and checks it is not in the commit.
 - **The git shim refuses `git checkout -`** (switch to the previous branch). D2 covers it.
+
+### Update 2026-11-27: GLM-5.4 (plugin 0.11.0)
+
+GLM-5.4 reached the coding plans on 2026-11-22. Making the plugin run on it was mostly a
+provider-catalog problem, read out of the 3.18.2 CLI bundle and measured live:
+
+- **The pin hid the model.** `_zcode_provider_env` pinned `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` to the
+  catalog shipped with the app (revision 44), which predates GLM-5.4. The catalog carrying it
+  (revision 48) is the desktop app's runtime-refreshed copy under
+  `~/.zcode/v2/runtime/provider/<platform>/<appVersion>/<endpoint>/`. With both
+  `ZCODE_*_PROVIDER_CONFIG_FILE` variables pre-set the CLI takes them verbatim and never consults
+  that copy. The pin is now the highest-revision catalog available, read-only
+  (`resolve_zcode_builtin_catalog`).
+- **`model.main` does not choose the reviewer's model** once `zcode login` has written
+  `provider_config.json`: the CLI imports the legacy CLI config only when that catalog is missing.
+  The reviewer's model is the catalog's `defaultModelSelection` or, when that carries no reasoning
+  level, the first model the catalog lists for the plan. So the reviewer moved to GLM-5.4 through
+  the catalog alone. Measured 2026-11-27 through the engine's own call path, with the default
+  selection still on GLM-5.3: `GLM-5.4 (reasoning effort: max)`.
+- **Default model.** A delegate run used to leave the pin untouched and select whatever
+  `defaultModelSelection` named, which is GLM-5.3 on an existing device. It now pins `GLM-5.4`
+  (`ZCODE_DEFAULT_MODEL`). `GLM-5.3` and `GLM-5.3-Flash` stay selectable through `--model` and
+  `delegate.model`.
+- **Effort.** `high` stays the default. Revision 48 gives GLM-5.4 the same `low`/`high`/`max` as
+  GLM-5.3: it has no rule of its own, so the `glm` rule before `glm-5` applies. Live, 2026-11-26:
+  `GLM-5.4 (reasoning effort: high)`.
+- **Validation source.** Effort validation read the app-shipped catalog with a longest-pattern
+  heuristic. It now reads the catalog the CLI will load and resolves rules the way the CLI does:
+  anchored, case-insensitive patterns overlaid in catalog order, the last match carrying `values`
+  winning. The old heuristic mis-read revision 48 (GLM-5.3 and GLM-5.4 as `disabled`/`enabled`),
+  which would have refused `high` for both.
+- **A catalog older than the model refuses the run** up front. The error names the catalog, its
+  revision and the models that still run, and nothing has been locked, edited or spent. The
+  catalog's fallback rules match every model id, so an unknown model would otherwise fail later
+  with a misleading effort message.
+- **Not done:** the agentic live smoke run (Rollout step 5). The two live probes were one-word
+  prompts: the delegate selection shape and the reviewer path.
+
+Tests: `tests/test_zcode_catalog.py` (new), plus D12 and D13 in `tests/run_delegate_e2e.py`. Zero
+model spend.

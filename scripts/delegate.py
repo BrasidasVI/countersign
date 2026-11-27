@@ -32,9 +32,16 @@ and the effort from `config.defaultModelSelection.options.reasoningLevel` in
 ~/.zcode/v2/provider_config.json (verified against the CLI bundle - see the
 plan's "As built"; the desktop app's
 provider.<p>.models.<m>.reasoning.defaultVariant in ~/.zcode/v2/config.json
-is written too, matching the plan's named key). No ZCODE_* env var can
-redirect ~/.zcode/cli/config.json, so per-run private copies are impossible
-and the runner edits the shared files under
+is written too, matching the plan's named key). Measured in the 3.18.2
+bundle (2026-11-26): once `zcode login` has written provider_config.json,
+its defaultModelSelection is what selects the model - model.main only seeds
+a machine without that catalog. The run's model defaults to GLM-5.4
+(ZCODE_DEFAULT_MODEL; GLM-5.3 and GLM-5.3-Flash stay selectable), and both
+the model and the effort are validated against the provider catalog the CLI
+will actually load (resolve_zcode_builtin_catalog), which also has to list
+the model at all - a catalog older than the model refuses the run up front.
+No ZCODE_* env var can redirect ~/.zcode/cli/config.json, so per-run
+private copies are impossible and the runner edits the shared files under
 ~/.countersign/zcode-config.lock, saving originals + written values next to
 the lock and restoring them in a finally block and on SIGINT/SIGTERM. A key
 another writer changed mid-run is left alone with a loud warning.
@@ -73,6 +80,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from zcode_common import (  # noqa: E402
+    ZCODE_DEFAULT_MODEL,
     OrchestratorError,
     _loads_cli_json,
     _looks_rate_limited,
@@ -80,10 +88,14 @@ from zcode_common import (  # noqa: E402
     _zcode_failure_hint,
     _zcode_provider_env,
     log,
+    resolve_zcode_builtin_catalog,
     resolve_zcode_cmd,
     set_heartbeat_secs,
     zcode_api_key,
+    zcode_catalog_models,
+    zcode_catalog_revision,
     zcode_model_desc,
+    zcode_model_levels,
     zcode_usage_entry,
 )
 
@@ -92,6 +104,10 @@ EXIT_ERR = 2
 
 QUOTA_ENDPOINT_DEFAULT = "https://api.z.ai/api/monitor/usage/quota/limit"
 DEFAULT_TIMEOUT_SECS = 900
+DEFAULT_MODEL = ZCODE_DEFAULT_MODEL
+# what `--model` accepts: the current default first, then the models the
+# coding plans still serve alongside it
+SELECTABLE_MODELS = (DEFAULT_MODEL, "GLM-5.3", "GLM-5.3-Flash")
 DEFAULT_EFFORT = "high"
 DEFAULT_MAX_START_SHARE = {"five_hour": 0.6, "weekly": 0.9}
 WAIT_GRACE_SECS = 180            # sleep to nextResetTime + 3 minutes
@@ -414,13 +430,14 @@ def _split_pin(pin: Optional[str]) -> tuple:
     if pin and "/" in pin:
         p, m = pin.split("/", 1)
         return p, m
-    return "zai-coding-plan", "GLM-5.3"
+    return "zai-coding-plan", DEFAULT_MODEL
 
 
-def catalog_variants(model: str) -> Optional[list]:
+def catalog_variants(model: str, catalog=None) -> Optional[list]:
     """Effort variants the catalog lists for the model, when a catalog is
     readable. Preferred source: the desktop v2 config's reasoning.variants;
-    fallback: the app-shipped builtin catalog's modelRules optionSpecs."""
+    fallback: `catalog`, the builtin catalog the headless CLI will load,
+    read the way the CLI reads its rules (zcode_model_levels)."""
     v2 = read_json_file(_desktop_config_path(), {})
     if isinstance(v2, dict):
         for prov in (v2.get("provider") or {}).values():
@@ -431,46 +448,41 @@ def catalog_variants(model: str) -> Optional[list]:
                 variants = (ment.get("reasoning") or {}).get("variants")
                 if isinstance(variants, list) and variants:
                     return [str(v) for v in variants]
-    for cjs in ("/opt/ZCode/resources/glm/zcode.cjs",
-                "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs"):
-        catalog = (Path(cjs).resolve().parent.parent / "config" / "provider"
-                   / "zcode-builtin.json")
-        if not catalog.is_file():
-            continue
-        rules = (read_json_file(catalog, {}).get("config", {})
-                 .get("modelConfigRules", {}).get("modelRules", []))
-        # the most SPECIFIC matching rule wins: the glm-5.3 pattern must beat
-        # the generic glm-5 and ".*" fallback rules ordered before it
-        best = None
-        for rule in rules if isinstance(rules, list) else []:
-            if not isinstance(rule, dict):
-                continue
-            mm = str(rule.get("modelMatch", ""))
-            try:
-                rx = re.compile(mm, re.IGNORECASE)
-            except re.error:
-                continue
-            if not (rx.fullmatch(model) or rx.search(model)):
-                continue
-            values = (rule.get("config", {}).get("optionSpecs", {})
-                      .get("reasoningLevel", {}).get("values"))
-            if isinstance(values, list) and values and (
-                    best is None or len(mm) > best[0]):
-                best = (len(mm), [str(v) for v in values])
-        if best:
-            return best[1]
-    return None
+    return zcode_model_levels(catalog, model) if catalog is not None else None
 
 
-def validate_effort(effort: str, model: str) -> Optional[str]:
+def validate_effort(effort: str, model: str, catalog=None) -> Optional[str]:
     """None when OK; an error message when the catalog does not list effort."""
-    variants = catalog_variants(model)
+    variants = catalog_variants(model, catalog)
     if variants is None:
         return None            # no readable catalog: cannot validate offline
     if effort in variants:
         return None
     return (f"reasoning effort '{effort}' is not listed for {model} in the "
             f"provider catalog (variants: {', '.join(variants)})")
+
+
+def model_catalog_problem(model: str, catalog) -> Optional[str]:
+    """None when the model may run: the catalog lists it, or none is
+    readable to tell (cannot validate offline). Otherwise an error naming
+    the catalog. Checked before the effort on purpose: the catalog's
+    fallback rules match ANY model id, so an unknown model would otherwise
+    fail later with a misleading effort message - or, on the CLI side, as
+    'model not found' - instead of the actual cause, a catalog that
+    predates the model."""
+    if catalog is None:
+        return None
+    listed = zcode_catalog_models(catalog)
+    if not listed or model in listed:
+        return None
+    others = [m for m in SELECTABLE_MODELS if m != model and m in listed]
+    return (f"{model} is not in the ZCode provider catalog the headless "
+            f"CLI will load ({catalog}, revision "
+            f"{zcode_catalog_revision(catalog)}) - it predates that model. "
+            "Start the ZCode desktop app once so it refreshes the catalog "
+            "under ~/.zcode/v2/runtime/provider/ (or update the app)"
+            + (f"; until then these run as they are: {', '.join(others)}"
+               if others else ""))
 
 
 def _lock_path() -> Path:
@@ -1045,11 +1057,14 @@ def run_command(args, config: dict) -> int:
             run.report.error = f"--repo {rp} is not a git repository"
             return finish(run, started, EXIT_ERR)
 
-    # model/effort resolution + validation
+    # model/effort resolution + validation against the catalog the CLI loads
     dconf = config.get("delegate") or {}
     effort = args.effort or dconf.get("effort") or DEFAULT_EFFORT
-    model = args.model or dconf.get("model")
-    verr = validate_effort(effort, model or _split_pin(_current_pin())[1])
+    model = str(args.model or dconf.get("model") or DEFAULT_MODEL)
+    catalog = resolve_zcode_builtin_catalog(
+        SimpleNamespace(zcode_cmd=run.zcode_cmd()))
+    verr = (model_catalog_problem(model, catalog)
+            or validate_effort(effort, model, catalog))
     if verr:
         run.report.outcome = "refused"
         run.report.error = verr
@@ -1437,10 +1452,10 @@ def main(argv: Optional[list] = None) -> int:
     pr.add_argument("--repo", action="append", default=[], metavar="DIR",
                     help="repository to work in; REPEAT per repo (default: "
                          "the git repo containing the current directory)")
-    pr.add_argument("--model", choices=["GLM-5.3", "GLM-5.3-Flash"],
+    pr.add_argument("--model", choices=list(SELECTABLE_MODELS),
                     help="model for the run (default: delegate.model in "
-                         "~/.countersign/config.json, else the current pin "
-                         "is left untouched)")
+                         "~/.countersign/config.json, else "
+                         f"{DEFAULT_MODEL})")
     pr.add_argument("--effort", metavar="VARIANT",
                     help="reasoning effort (default: delegate.effort, else "
                          f"{DEFAULT_EFFORT})")

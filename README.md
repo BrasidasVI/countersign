@@ -87,7 +87,7 @@ so first use needs no manual setup. The merged content is:
       "options": { "baseURL": "https://api.z.ai/api/anthropic" }
     }
   },
-  "model": { "main": "zai-coding-plan/GLM-5.3" }
+  "model": { "main": "zai-coding-plan/GLM-5.4" }
 }
 ```
 
@@ -95,10 +95,31 @@ Note `model.main` must be the STRING `"provider/model"`. The API key comes
 from the `ZCODE_API_KEY` environment variable, or auto-loads from the ZCode
 desktop app's config (`~/.zcode/v2/config.json`) if you're logged in there.
 
+**Which GLM runs, and the provider catalog (0.11.0).** Countersign targets
+GLM-5.4 (on the coding plans since 2026-11-22).
+
+- **The catalog the CLI loads.** The headless CLI resolves models against
+  ZCode's built-in provider catalog. The copy shipped with the app
+  (3.18.2: revision 44) predates GLM-5.4; the desktop app keeps a
+  runtime-refreshed copy under `~/.zcode/v2/runtime/provider/`, where
+  GLM-5.4 first appears (revision 48). Countersign hands the CLI the
+  highest-revision catalog it can find — the refreshed copies and the
+  shipped one — read-only. Before 0.11.0 it pinned the shipped file alone,
+  which hid every model released after the installed app.
+- **Which model is selected.** A delegate run pins its model explicitly
+  (default GLM-5.4) and refuses up front when the catalog does not list
+  it. The reviewer takes ZCode's own default: with a `zcode login` that is
+  `defaultModelSelection` in `~/.zcode/v2/provider_config.json` or, when
+  that carries no reasoning level, the first model the catalog lists for
+  the plan — GLM-5.4 from revision 48, at the catalog's default level
+  (`max`). (`model.main` above only seeds a machine without that catalog.)
+
 The reviewer's model is logged on every run: the configured pin
 (`model.main`) at startup, then after the first reviewer call the actual
 model + reasoning effort as read from the CLI's own rollout record for that
-session — also emitted in the exit report JSON as `agent_models.zcode`.
+session — also emitted in the exit report JSON as `agent_models.zcode`. A
+reviewer still reported on GLM-5.3 means the catalog has not been
+refreshed: start the ZCode desktop app once, then re-run.
 
 The engine locates the bundled CLI (`zcode.cjs`) automatically on Windows
 (per-user and machine-wide installs), Linux (`/opt/ZCode`), and macOS
@@ -250,11 +271,15 @@ Properties, in brief:
   absolute-path git call bypasses the shim — the report flags committed
   work as `glm_committed` and the diff still covers it.
 - **Model and effort.** The headless CLI has no model/effort flag; the
-  runner sets the model pin and the reasoning effort (default `high`,
-  validated against the provider catalog) in the shared ZCode config
-  files under `~/.countersign/zcode-config.lock`, and restores the exact
+  runner sets the model (default `GLM-5.4`; `--model GLM-5.3` or
+  `GLM-5.3-Flash` picks the other models on the coding plans) and the
+  reasoning effort (default `high`) in the shared ZCode config files under
+  `~/.countersign/zcode-config.lock`, and restores the exact
   originals on every exit path (a key another writer changed mid-run is
-  left alone with a loud warning). `model_served` in the report is the
+  left alone with a loud warning). Both are validated against the provider
+  catalog the CLI will load, before anything is edited or spent: a catalog
+  that does not list the model refuses the run and names the catalog's
+  revision. `model_served` in the report is the
   ground truth read back from the CLI's own rollout record.
 - **Quota-aware.** A pre-check on the z.ai usage monitor (key from
   `ZAI_API_KEY` or `delegate.zai_key_file`; never logged) refuses to start
@@ -336,6 +361,7 @@ example.
 | `tests/run_delegate_e2e.py` | Delegate runner e2e test with a stub ZCode (zero model spend): `python3 tests/run_delegate_e2e.py` |
 | `tests/run_e2e.py` | End-to-end engine test with stub agents (zero model spend): `python3 tests/run_e2e.py` |
 | `tests/test_zcode_keyring_launch.py` | Unit tests for the os-keyring launch-dir shim against a fake app layout incl. a format-true asar (zero model spend): `python3 tests/test_zcode_keyring_launch.py` |
+| `tests/test_zcode_catalog.py` | Unit tests for the provider-catalog resolution (highest revision wins, ties and unreadable copies, endpoint scoping, the env pin) and the rule resolution that mirrors the CLI (zero model spend): `python3 tests/test_zcode_catalog.py` |
 
 ## Migrating from the terminal launcher (v0.1)
 

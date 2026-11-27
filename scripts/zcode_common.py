@@ -16,6 +16,7 @@ global before the move).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -26,6 +27,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 
 class OrchestratorError(RuntimeError):
@@ -341,6 +343,13 @@ def _zcode_explicit_cmd(explicit: str) -> list[str]:
 # from a separate `zcode login` (OAuth, shared credentials in ~/.zcode/v2):
 # the CLI ignores ZCODE_API_KEY, and login picks the live account:* provider
 # ids, so a stale model.main here no longer breaks anything - login wins.
+# Measured in the 3.18.2 bundle (2026-11-26): "login wins" is literal - once
+# ~/.zcode/v2/provider_config.json exists the CLI imports this file's
+# model.main only when that catalog is missing, and takes the model from the
+# catalog's defaultModelSelection instead. So this default seeds API-key
+# setups only; which GLM serves a reviewer depends on the provider catalog
+# the CLI loads (see resolve_zcode_builtin_catalog).
+ZCODE_DEFAULT_MODEL = "GLM-5.4"
 ZCODE_CLI_CONFIG_DEFAULTS = {
     "provider": {
         "zai-coding-plan": {
@@ -348,8 +357,157 @@ ZCODE_CLI_CONFIG_DEFAULTS = {
             "options": {"baseURL": "https://api.z.ai/api/anthropic"},
         }
     },
-    "model": {"main": "zai-coding-plan/GLM-5.3"},
+    "model": {"main": f"zai-coding-plan/{ZCODE_DEFAULT_MODEL}"},
 }
+
+
+# --------------------------------------------------------------------------
+# Provider catalog resolution
+# --------------------------------------------------------------------------
+# The headless CLI pairs two catalogs: the personal one (`zcode login` writes
+# ~/.zcode/v2/provider_config.json) and ZCode's built-in one. Left to itself
+# the CLI finds the built-in catalog next to its own bundle (a path guess
+# that overshoots on the Linux /opt install) and keeps a runtime-refreshed
+# copy of the CDN release under ~/.zcode/v2/runtime/provider/. New models
+# reach that copy first: GLM-5.4 (coding plans, 2026-11-22) is in catalog
+# revision 48 but not in the one shipped with app 3.18.2 (revision 44).
+# With both ZCODE_*_PROVIDER_CONFIG_FILE variables already set the CLI takes
+# them verbatim and never consults its runtime copy, so pinning the shipped
+# file alone hides every model released after the app. The pin is therefore
+# the highest-revision catalog available. It is only read: the desktop app
+# keeps refreshing its own copy, and the CLI performs no CDN refresh (and no
+# write) for a catalog handed to it this way.
+
+
+def zcode_catalog_revision(catalog) -> Optional[int]:
+    """A catalog's revision number, or None when it cannot be read."""
+    if catalog is None:
+        return None
+    try:
+        rev = json.loads(Path(catalog).read_text(encoding="utf-8")).get("revision")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return rev if isinstance(rev, int) and not isinstance(rev, bool) else None
+
+
+def _zcode_v2_dir() -> Path:
+    # ZCODE_DATA_BASE_DIR overrides the base under which .zcode/v2/* lives,
+    # the same default the CLI fills in for its own personal catalog.
+    return Path(os.environ.get("ZCODE_DATA_BASE_DIR") or Path.home()) / ".zcode" / "v2"
+
+
+def _zcode_runtime_endpoint_dirname() -> Optional[str]:
+    """The endpoint-scoped dir name at the end of
+    runtime/provider/<platform>/<appVersion>/<endpoint>/, or None when
+    nothing narrows the search.
+
+    The CLI names it `endpoint-<sha256(origin)[:32]>`, the origin coming from
+    ZCODE_BASE_URL / ZCODE_ENDPOINT_ORIGIN or its own production default.
+    Only an explicit override narrows the search: on the default endpoint
+    every dir qualifies, whatever the install happens to have.
+    """
+    origin = (os.environ.get("ZCODE_BASE_URL")
+              or os.environ.get("ZCODE_ENDPOINT_ORIGIN") or "").strip()
+    parsed = urlparse(origin) if origin else None
+    if parsed is None or not parsed.scheme or not parsed.netloc:
+        return None
+    origin_id = f"{parsed.scheme}://{parsed.netloc}".encode("utf-8")
+    return "endpoint-" + hashlib.sha256(origin_id).hexdigest()[:32]
+
+
+def resolve_zcode_builtin_catalog(cfg) -> Optional[Path]:
+    """The built-in provider catalog to hand the headless CLI for this
+    launch: the highest-revision one among the catalog shipped next to the
+    bundle in zcode_cmd and the runtime-refreshed copies under
+    ~/.zcode/v2/runtime/provider/. Ties keep the shipped file, as the CLI's
+    own choice does. None when no candidate is readable."""
+    bundled = None
+    for arg in getattr(cfg, "zcode_cmd", None) or []:
+        if arg.endswith(".cjs"):
+            candidate = (Path(arg).resolve().parent.parent
+                         / "config" / "provider" / "zcode-builtin.json")
+            bundled = candidate if candidate.is_file() else None
+            break
+    refreshed = sorted((_zcode_v2_dir() / "runtime" / "provider").glob(
+        f"*/*/{_zcode_runtime_endpoint_dirname() or '*'}/zcode-builtin.json"))
+    best, best_rev = None, None
+    for path in ([bundled] if bundled else []) + refreshed:
+        rev = zcode_catalog_revision(path)     # None for a copy mid-write
+        if rev is not None and (best_rev is None or rev > best_rev):
+            best, best_rev = path, rev
+    return best
+
+
+def zcode_catalog_models(catalog) -> set:
+    """Model ids a built-in catalog lists: the plans' builtinModelIds plus
+    every exact model rule. Empty when it cannot be read."""
+    try:
+        config = json.loads(Path(catalog).read_text(encoding="utf-8"))["config"]
+        provider_rules, model_rules = config["providerConfigRules"], config["modelConfigRules"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return set()
+    models = set()
+    for rule in [r for g in ("providerRules", "templateRules")
+                 for r in _catalog_rules(provider_rules, g)]:
+        listed = _rule_config(rule).get("builtinModelIds")
+        if isinstance(listed, list):
+            models.update(str(m) for m in listed)
+    for rule in [r for g in ("templateModelRules", "builtinProviderModelRules")
+                 for r in _catalog_rules(model_rules, g)]:
+        if rule.get("modelId"):
+            models.add(str(rule["modelId"]))
+    return models
+
+
+def _catalog_rules(container, group) -> list:
+    entries = container.get(group) if isinstance(container, dict) else None
+    return [r for r in entries if isinstance(r, dict)] if isinstance(entries, list) else []
+
+
+def _rule_config(rule) -> dict:
+    config = rule.get("config")
+    return config if isinstance(config, dict) else {}
+
+
+def _rule_levels(rule) -> Optional[list]:
+    specs = _rule_config(rule).get("optionSpecs")
+    level = specs.get("reasoningLevel") if isinstance(specs, dict) else None
+    values = level.get("values") if isinstance(level, dict) else None
+    return [str(v) for v in values] if isinstance(values, list) and values else None
+
+
+def zcode_model_levels(catalog, model: str) -> Optional[list]:
+    """Reasoning levels a built-in catalog allows for a model, resolved the
+    way the CLI's ModelConfigRules.resolve does: every rule whose anchored,
+    case-insensitive pattern matches is overlaid in catalog order, so the
+    LAST match carrying `values` decides (GLM-5.3: its own rule; GLM-5.4,
+    which has no rule yet: the glm rule before it). The api-typed and
+    site-typed rule groups are left out - on ZCode's own plans they only
+    remap how a level is sent - and the exact per-provider rules are matched
+    by model id alone; today they only enable a model. None when the
+    catalog is unreadable or no rule with values matches."""
+    try:
+        rules = json.loads(Path(catalog).read_text(encoding="utf-8"))["config"]["modelConfigRules"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    ordered = [r for g in ("modelRules", "templateModelRules", "builtinProviderModelRules")
+               for r in _catalog_rules(rules, g)]
+    levels = None
+    for rule in ordered:
+        values = _rule_levels(rule)
+        if values is None:
+            continue
+        if rule.get("modelMatch") is not None:
+            try:
+                matched = re.fullmatch(str(rule["modelMatch"]), model,
+                                       re.IGNORECASE) is not None
+            except re.error:
+                continue      # a JS-only pattern: let the CLI judge it
+        else:
+            matched = str(rule.get("modelId")) == model     # exact rule
+        if matched:
+            levels = values
+    return levels
 
 
 def _zcode_provider_env(cfg) -> dict:
@@ -359,7 +517,10 @@ def _zcode_provider_env(cfg) -> dict:
     relative to its own location; the guess overshoots on the Linux /opt
     install (five directories up lands at /config/provider/...) and kills
     the run with "cannot locate CLI ZCode Built-in Provider Config".
-    Handing it the app-shipped file removes the guess.
+    Handing it a real file removes the guess - and since 0.11.0 that file is
+    the highest-revision catalog available (resolve_zcode_builtin_catalog),
+    not just the app-shipped one, so models released after the installed app
+    (GLM-5.4) resolve too.
 
     The 2026-10-19 rebuild additionally pairs the two catalogs: its provider
     registry rejects a builtin pin without a personal one ("...路径必须同时
@@ -372,19 +533,16 @@ def _zcode_provider_env(cfg) -> dict:
     """
     if os.environ.get("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"):
         return {}
-    for arg in cfg.zcode_cmd:
-        if arg.endswith(".cjs"):
-            candidate = (Path(arg).resolve().parent.parent
-                         / "config" / "provider" / "zcode-builtin.json")
-            if candidate.is_file():
-                env = {"ZCODE_BUILTIN_PROVIDER_CONFIG_FILE": str(candidate)}
-                data_base = os.environ.get("ZCODE_DATA_BASE_DIR") or str(Path.home())
-                personal = Path(data_base) / ".zcode" / "v2" / "provider_config.json"
-                if personal.is_file():
-                    env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"] = str(personal)
-                return env
-            break
-    return {}
+    if not any(arg.endswith(".cjs") for arg in cfg.zcode_cmd):
+        return {}             # a `zcode` on PATH: no bundle layout to pin
+    catalog = resolve_zcode_builtin_catalog(cfg)
+    if catalog is None:
+        return {}
+    env = {"ZCODE_BUILTIN_PROVIDER_CONFIG_FILE": str(catalog)}
+    personal = _zcode_v2_dir() / "provider_config.json"
+    if personal.is_file():
+        env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"] = str(personal)
+    return env
 
 
 def _zcode_failure_hint(stderr: str) -> str:

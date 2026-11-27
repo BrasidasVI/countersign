@@ -7,7 +7,8 @@ temporary HOME so no real ~/.zcode or ~/.countersign file is touched):
   D1  happy path      : tracked-file edit + brand-new UNADDED file ->
                         outcome done, both in files[] (new one status A),
                         caller tree untouched, usage filled, config set
-                        mid-run (effort high) and restored after.
+                        mid-run (default model GLM-5.4, effort high) and
+                        restored after.
   D1b no usage        : stub reply without a usage key -> usage fields null.
   D2  git shim refused: commit/push/stash, checkout main, checkout -b,
                         switch, reset --hard, branch -D, worktree add ->
@@ -31,6 +32,11 @@ temporary HOME so no real ~/.zcode or ~/.countersign file is touched):
                         with caller changes is refused.
   D11 clean           : removes worktree+branch after apply; refuses on
                         unapplied work / post-apply edits; --force overrides.
+  D12 catalog         : validation reads the catalog the CLI will load - the
+                        NEWEST revision under ~/.zcode/v2/runtime (the one
+                        with GLM-5.4), with the CLI's own rule order.
+  D13 stale catalog   : a catalog that predates the model refuses the run
+                        up front, naming the revision; listed models run.
 """
 import json
 import os
@@ -54,14 +60,27 @@ def check(name, cond, detail=""):
         failures.append(name)
 
 
-def run_delegate(args, home, mode, extra_env=None, cwd=None, timeout=300):
-    env = dict(os.environ,
-               HOME=str(home),
-               CS_STUB_MODE=mode,
+# The ZCode desktop app exports its own ZCODE_* catalog pins and endpoint to
+# processes it spawns. These tests model countersign's normal host (a Claude
+# Code session, a terminal), where none are set and the runner's own catalog
+# resolution applies.
+HOST_SCRUB = ("ZAI_API_KEY", "ZCODE_API_KEY", "ZCODE_BUILTIN_PROVIDER_CONFIG_FILE",
+              "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE", "ZCODE_DATA_BASE_DIR",
+              "ZCODE_BASE_URL", "ZCODE_ENDPOINT_ORIGIN")
+
+
+def host_env(home, mode, extra_env=None):
+    env = dict(os.environ, HOME=str(home), CS_STUB_MODE=mode,
                CS_STUB_STATE_DIR=str(home / "stub-state"),
                CS_STUB_OBSERVE=str(home / "observed.jsonl"))
-    env.pop("ZAI_API_KEY", None)
+    for k in HOST_SCRUB:
+        env.pop(k, None)
     env.update(extra_env or {})
+    return env
+
+
+def run_delegate(args, home, mode, extra_env=None, cwd=None, timeout=300):
+    env = host_env(home, mode, extra_env)
     proc = subprocess.run([PY, str(DELEGATE), *args], capture_output=True,
                           text=True, encoding="utf-8", errors="replace",
                           env=env, cwd=str(cwd or home), timeout=timeout)
@@ -91,8 +110,12 @@ def make_repo(path, gitignore=False):
 
 
 def seed_configs(home, cli_main="zai-coding-plan/GLM-5.3",
-                 selection=None, default_variant=None):
-    """Pre-seed the zcode config files inside the temp HOME (never the real one)."""
+                 selection=None, default_variant=None,
+                 models=("GLM-5.4", "GLM-5.3", "GLM-5.3-Flash")):
+    """Pre-seed the zcode config files inside the temp HOME (never the real one).
+
+    The seeded pin and selection stay GLM-5.3 on purpose: an existing
+    machine's ZCode defaults, which a run must pin over and restore."""
     cli = home / ".zcode" / "cli" / "config.json"
     cli.parent.mkdir(parents=True, exist_ok=True)
     cli.write_text(json.dumps({"model": {"main": cli_main}}, indent=2),
@@ -107,14 +130,55 @@ def seed_configs(home, cli_main="zai-coding-plan/GLM-5.3",
                      "modelId": "GLM-5.3"}}}, indent=2), encoding="utf-8")
     pc.chmod(0o600)   # owner-only, as ZCode writes it
     v2 = home / ".zcode" / "v2" / "config.json"
-    models = {}
-    for m in ("GLM-5.3", "GLM-5.3-Flash"):
-        models[m] = {"reasoning": {"enabled": True,
-                                   "variants": ["low", "high", "max"],
-                                   "defaultVariant": default_variant or "low"}}
+    v2_models = {}
+    for m in models:
+        v2_models[m] = {"reasoning": {"enabled": True,
+                                      "variants": ["low", "high", "max"],
+                                      "defaultVariant": default_variant or "low"}}
     v2.write_text(json.dumps(
-        {"provider": {"builtin:zai-coding-plan": {"models": models}}},
+        {"provider": {"builtin:zai-coding-plan": {"models": v2_models}}},
         indent=2), encoding="utf-8")
+
+
+def seed_runtime_catalog(home, revision, plan_models, app_version="3.18.2"):
+    """A runtime-refreshed builtin catalog in the CLI's layout under the
+    temp HOME: runtime/provider/<platform>/<appVersion>/<endpoint>/.
+
+    Revision 44 is what app 3.18.2 shipped (no GLM-5.4) and its rule
+    shapes; revision 48 (2026-11-22) put GLM-5.4 first on the coding plans
+    AND changed the glm rule shapes - under 48 a rule for GLM-5.3 has to
+    beat a longer generic glm-5 pattern, which is why the runner resolves
+    rules in catalog order like the CLI instead of by pattern length."""
+    rules = ([{"modelMatch": ".*",
+               "config": {"optionSpecs": {"reasoningLevel": {"values": ["disabled", "enabled"]}}}},
+              {"modelMatch": ".*glm-5.*",
+               "config": {"optionSpecs": {"reasoningLevel": {"values": ["disabled", "enabled"]}}}}]
+             if revision < 48 else
+             [{"modelMatch": ".*",
+               "config": {"optionSpecs": {"reasoningLevel": {"values": ["disabled", "enabled"]}}}},
+              {"modelMatch": "(?:.*/)?glm[^/]*",
+               "config": {"optionSpecs": {"reasoningLevel": {"values": ["low", "high", "max"]}}}},
+              {"modelMatch": "(?:.*/)?glm-5(?:-[0-9]{6,8})?",
+               "config": {"optionSpecs": {"reasoningLevel": {"values": ["disabled", "enabled"]}}}}])
+    rules += [{"modelMatch": ".*glm-5\\.3.*",
+               "config": {"optionSpecs": {"reasoningLevel": {"values": ["low", "high", "max"]}}}},
+              {"modelMatch": ".*glm-5\\.3-flash.*", "config": {"properties": {}}}]
+    catalog = home / ".zcode" / "v2" / "runtime" / "provider" / "linux-x86_64" \
+        / app_version / "endpoint-00000000000000000000000000000000" / "zcode-builtin.json"
+    catalog.parent.mkdir(parents=True, exist_ok=True)
+    catalog.write_text(json.dumps(
+        {"schemaVersion": 1, "revision": revision,
+         "config": {
+             "providerConfigRules": {"providerRules": [
+                 {"providerId": "account:zai-individual-coding-plan",
+                  "config": {"builtinModelIds": list(plan_models)}}]},
+             "modelConfigRules": {
+                 "modelRules": rules,
+                 "builtinProviderModelRules": [
+                     {"providerId": "account:zai-individual-coding-plan",
+                      "modelId": m, "config": {"enabled": True}}
+                     for m in plan_models]}}}), encoding="utf-8")
+    return catalog
 
 
 def read_json(path):
@@ -143,7 +207,7 @@ with tempfile.TemporaryDirectory(prefix="cs-delegate-e2e-") as td:
     roll = home1 / ".zcode" / "cli" / "rollout"
     roll.mkdir(parents=True, exist_ok=True)
     (roll / "model-io-1.jsonl").write_text(json.dumps({
-        "sessionId": "stub-zcode-1", "model": {"modelId": "GLM-5.3"},
+        "sessionId": "stub-zcode-1", "model": {"modelId": "GLM-5.4"},
         "request": {"body": {"output_config": {"effort": "high"}}}}) + "\n",
         encoding="utf-8")
     rc, rep, err, nout = run_delegate(
@@ -168,7 +232,7 @@ with tempfile.TemporaryDirectory(prefix="cs-delegate-e2e-") as td:
           rep.get("usage") == {"input": 12000, "output": 600, "cache_read": 9000},
           json.dumps(rep.get("usage")))
     check("D1 model_served from rollout record",
-          rep.get("model_served") == "GLM-5.3 (reasoning effort: high)",
+          rep.get("model_served") == "GLM-5.4 (reasoning effort: high)",
           str(rep.get("model_served")))
     check("D1 check recorded exit 0",
           rep.get("checks") and rep["checks"][0]["exit"] == 0
@@ -185,21 +249,26 @@ with tempfile.TemporaryDirectory(prefix="cs-delegate-e2e-") as td:
     # config set DURING the run (observed by the stub) + restored after
     obs = [json.loads(l) for l in (home1 / "observed.jsonl").read_text(
         encoding="utf-8").splitlines()]
+    check("D1 default model GLM-5.4 pinned mid-run (cli pin + catalog selection)",
+          obs and obs[0].get("cli_model_main") == "zai-coding-plan/GLM-5.4"
+          and obs[0].get("default_selection", {}).get("modelId") == "GLM-5.4"
+          and obs[0]["default_selection"].get("providerId")
+          == "account:zai-individual-coding-plan",
+          str(obs))
     check("D1 effort high served mid-run",
           obs and obs[0].get("default_selection", {}).get("options", {})
           .get("reasoningLevel") == "high", str(obs))
-    check("D1 model key untouched (no --model)",
-          obs and obs[0].get("cli_model_main") == "zai-coding-plan/GLM-5.3",
-          str(obs))
     check("D1 provider_config.json stays owner-only (0600) after the edits",
           (home1 / ".zcode" / "v2" / "provider_config.json").stat().st_mode & 0o777 == 0o600)
-    check("D1 configs restored after the run",
+    check("D1 configs restored after the run (the GLM-5.3 originals, not upgraded)",
           read_json(home1 / ".zcode" / "cli" / "config.json")
           ["model"]["main"] == "zai-coding-plan/GLM-5.3"
           and read_json(home1 / ".zcode" / "v2" / "provider_config.json")
-          ["config"]["defaultModelSelection"].get("options") is None
+          ["config"]["defaultModelSelection"]
+          == {"providerId": "account:zai-individual-coding-plan",
+              "modelId": "GLM-5.3"}
           and read_json(home1 / ".zcode" / "v2" / "config.json")
-          ["provider"]["builtin:zai-coding-plan"]["models"]["GLM-5.3"]
+          ["provider"]["builtin:zai-coding-plan"]["models"]["GLM-5.4"]
           ["reasoning"]["defaultVariant"] == "low")
     run1 = rep["run_id"]
     check("D1 no leftover config lock",
@@ -475,10 +544,7 @@ with tempfile.TemporaryDirectory(prefix="cs-delegate-e2e-") as td:
         repo8c = make_repo(T / "drepo8c")
         brief8c = home8c / "brief8c.md"
         brief8c.write_text("# Brief\n\nGoal: hang.\n", encoding="utf-8")
-        envc = dict(os.environ, HOME=str(home8c), CS_STUB_MODE="delegate_hang",
-                    CS_STUB_STATE_DIR=str(home8c / "stub-state"),
-                    CS_STUB_OBSERVE=str(home8c / "observed.jsonl"))
-        envc.pop("ZAI_API_KEY", None)
+        envc = host_env(home8c, "delegate_hang")
         procc = subprocess.Popen(
             [PY, str(DELEGATE), "run", "--brief", str(brief8c),
              "--repo", str(repo8c), "--zcode-cli", str(STUB_ZCODE),
@@ -691,6 +757,84 @@ with tempfile.TemporaryDirectory(prefix="cs-delegate-e2e-") as td:
     check("D11 post-apply edit refuses clean",
           rc != 0 and crep11b.get("outcome") == "refused",
           f"rc={rc} {str(crep11b)[:160]}")
+
+    # ---------------- D12: the catalog the CLI will load ---------------------
+    print("scenario D12: validation reads the NEWEST catalog, in the CLI's rule order")
+    home12 = T / "home12"
+    home12.mkdir()
+    # the desktop v2 config predates GLM-5.4 -> forces the builtin-catalog source
+    seed_configs(home12, models=("GLM-5.3", "GLM-5.3-Flash"))
+    seed_runtime_catalog(home12, 44, ("GLM-5.3", "GLM-5.3-Flash"),
+                         app_version="3.17.2")          # an older app's copy
+    seed_runtime_catalog(home12, 48, ("GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"))
+    repo12 = make_repo(T / "drepo12")
+    brief12 = home12 / "brief12.md"
+    brief12.write_text("# Brief\n\nGoal: catalog.\n", encoding="utf-8")
+    run12 = ["run", "--brief", str(brief12), "--repo", str(repo12),
+             "--zcode-cli", str(STUB_ZCODE), "--heartbeat", "0"]
+    rc, rep12, err12, nout = run_delegate(run12, home12, "delegate")
+    obs12 = [json.loads(l) for l in (home12 / "observed.jsonl").read_text(
+        encoding="utf-8").splitlines()]
+    check("D12 default GLM-5.4 run is accepted on the newest catalog",
+          rc == 0 and rep12.get("outcome") == "done", f"rc={rc} {str(rep12)[:160]}")
+    check("D12 GLM-5.4 at effort high pinned and served",
+          obs12 and obs12[0].get("cli_model_main") == "zai-coding-plan/GLM-5.4"
+          and obs12[0]["default_selection"]["options"]["reasoningLevel"] == "high"
+          and rep12.get("model_served") == "GLM-5.4 (reasoning effort: high)",
+          str(obs12) + str(rep12.get("model_served")))
+    rc, rep12b, err12b, nout = run_delegate(
+        run12 + ["--model", "GLM-5.3", "--effort", "high"], home12, "delegate")
+    check("D12 GLM-5.3 at high still valid: its rule wins in catalog order, not by pattern length",
+          rc == 0 and rep12b.get("outcome") == "done"
+          and str(rep12b.get("model_served")).startswith("GLM-5.3"),
+          f"rc={rc} {str(rep12b.get('error'))[:200]}")
+    rc, rep12c, err12c, nout = run_delegate(
+        run12 + ["--effort", "medium"], home12, "delegate")
+    check("D12 an unlisted effort is refused naming the newest catalog's levels",
+          rc != 0 and rep12c.get("outcome") == "refused"
+          and "medium" in str(rep12c.get("error"))
+          and "low, high, max" in str(rep12c.get("error")),
+          f"rc={rc} {str(rep12c.get('error'))[:200]}")
+
+    # ---------------- D13: a catalog older than the model --------------------
+    print("scenario D13: a catalog that predates the model refuses the run up front")
+    home13 = T / "home13"
+    home13.mkdir()
+    # a machine whose newest catalog is still revision 44 (the desktop app
+    # has not refreshed since GLM-5.4 shipped): GLM-5.4 cannot be served
+    seed_configs(home13, models=("GLM-5.3", "GLM-5.3-Flash"))
+    seed_runtime_catalog(home13, 44, ("GLM-5.3", "GLM-5.3-Flash"))
+    repo13 = make_repo(T / "drepo13")
+    brief13 = home13 / "brief13.md"
+    brief13.write_text("# Brief\n\nGoal: stale catalog.\n", encoding="utf-8")
+    run13 = ["run", "--brief", str(brief13), "--repo", str(repo13),
+             "--zcode-cli", str(STUB_ZCODE), "--heartbeat", "0"]
+    rc, rep13, err13, nout = run_delegate(run13, home13, "delegate")
+    check("D13 default run refused",
+          rc != 0 and rep13.get("outcome") == "refused",
+          f"rc={rc} {str(rep13)[:160]}")
+    err13s = str(rep13.get("error"))
+    check("D13 error names the model, the catalog revision and what still runs",
+          "GLM-5.4" in err13s and "revision 44" in err13s
+          and "GLM-5.3" in err13s and "runtime/provider" in err13s,
+          err13s[:300])
+    check("D13 refused before anything was touched (no worktree, config, lock or CLI call)",
+          not rep13.get("repos")
+          and not list(T.glob("drepo13-glm-*"))
+          and read_json(home13 / ".zcode" / "cli" / "config.json")
+          ["model"]["main"] == "zai-coding-plan/GLM-5.3"
+          and read_json(home13 / ".zcode" / "v2" / "provider_config.json")
+          ["config"]["defaultModelSelection"]
+          == {"providerId": "account:zai-individual-coding-plan",
+              "modelId": "GLM-5.3"}
+          and not (home13 / ".countersign" / "zcode-config.lock").exists()
+          and not (home13 / "observed.jsonl").exists())
+    rc, rep13b, err13b, nout = run_delegate(
+        run13 + ["--model", "GLM-5.3"], home13, "delegate")
+    check("D13 a model the old catalog does list still runs",
+          rc == 0 and rep13b.get("outcome") == "done"
+          and str(rep13b.get("model_served")).startswith("GLM-5.3"),
+          f"rc={rc} {str(rep13b.get('error'))[:200]}")
 
     # ---------------- misc: no repo, bad effort ------------------------------
     print("scenario M: no git repo + invalid effort refused")
