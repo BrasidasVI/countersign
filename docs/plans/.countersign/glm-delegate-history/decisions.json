@@ -1,0 +1,23 @@
+[
+ {
+  "question": "What should the default reasoning effort for delegated work be — high, or the catalog default (max)?",
+  "why": "It sets how fast delegate runs burn the 5-hour quota window (measured on 2026-10-22: high/max effort exhausted a window in 11–30 minutes on Lite) versus output quality on well-specified briefs.",
+  "options": [
+   "high",
+   "max (catalog default)",
+   "no default — leave the config files untouched unless the caller passes --effort"
+  ],
+  "recommendation": "high — the plan's own measurements make quota, not reasoning depth, the bottleneck for well-specified implementation briefs.",
+  "answer": "high"
+ },
+ {
+  "question": "Should --on-limit default to return or wait when the z.ai quota is hit mid-run?",
+  "why": "It decides whether the calling session gets control back immediately with the reset time (human chooses when to resume) versus the runner sleeping until the reset — potentially hours — before continuing the session itself.",
+  "options": [
+   "return",
+   "wait"
+  ],
+  "recommendation": "return — it keeps the human in the decision loop the design centres on, and resume is a single command once the window resets.",
+  "answer": "return"
+ }
+]

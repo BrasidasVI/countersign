@@ -1,0 +1,4 @@
+{
+  "What should the default reasoning effort for delegated work be — high, or the catalog default (max)?": "high",
+  "Should --on-limit default to return or wait when the z.ai quota is hit mid-run?": "return"
+}

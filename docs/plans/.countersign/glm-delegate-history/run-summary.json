@@ -1,0 +1,23 @@
+{
+  "outcome": "consensus",
+  "strategy": "chained",
+  "iterations_used": 1,
+  "max_iterations": 5,
+  "finished_at": "2026-10-22T18:34:39.333699+00:00",
+  "usage": {
+    "claude": {},
+    "zcode": {
+      "modelRequestCount": 3,
+      "inputTokens": 258937,
+      "outputTokens": 5555,
+      "totalTokens": 264492,
+      "cacheReadTokens": 240704,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 0,
+      "webFetchRequests": 0,
+      "webSearchRequests": 0
+    }
+  },
+  "plan": "/home/grant-hulme/Documents/countersign/docs/plans/glm-delegate.md",
+  "history_dir": "/home/grant-hulme/Documents/countersign/docs/plans/.countersign/glm-delegate-history"
+}
