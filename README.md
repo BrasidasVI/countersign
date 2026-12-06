@@ -48,13 +48,14 @@ skill flow (default):
 plan mode (/countersign): your planning doc -> consensus loop -> final plan
 ```
 
-In both entry points, product decisions escalate to you in the chat;
-nothing is ever pushed.
+In plan mode and in the implement flow, product decisions escalate to you
+in the chat; nothing is ever pushed.
 
 ## Install
 
-Requires: Claude Code (claude CLI logged in), the ZCode desktop app
-(its bundled headless CLI + a login), node, python 3.9+.
+Requires: Claude Code (claude CLI logged in), the ZCode desktop app (for
+its bundled headless CLI, logged in through `zcode login`), node,
+python 3.9+.
 
 ```bash
 # from a Claude Code session:
@@ -77,7 +78,7 @@ desktop app's own config (known ZCode 0.16.x behavior), and refuses to run
 until a model provider is declared there. Since 0.3.1 the preflight detects
 that condition on a fresh device, merges the defaults below into the file
 (never overwriting existing values, never storing secrets), and retries —
-so first use needs no manual setup. The merged content is:
+so the file needs no manual editing. The merged content is:
 
 ```json
 {
@@ -91,9 +92,15 @@ so first use needs no manual setup. The merged content is:
 }
 ```
 
-Note `model.main` must be the STRING `"provider/model"`. The API key comes
-from the `ZCODE_API_KEY` environment variable, or auto-loads from the ZCode
-desktop app's config (`~/.zcode/v2/config.json`) if you're logged in there.
+Note `model.main` must be the STRING `"provider/model"`.
+
+**Login (the one manual step).** The headless CLI authenticates through its
+own `zcode login` — run it once in a terminal; it is separate from the
+desktop app's login. Since ZCode CLI 0.16.9 that login is what authorizes
+a run, and the CLI ignores `ZCODE_API_KEY`. Countersign still forwards a
+key when it finds one, for older CLIs: the `ZCODE_API_KEY` environment
+variable, else the desktop app's config (`~/.zcode/v2/config.json`). When
+a run fails for want of a login, the error says so.
 
 **Which GLM runs, and the provider catalog (0.11.0).** Countersign targets
 GLM-5.4 (on the coding plans since 2026-11-22).
@@ -122,11 +129,11 @@ reviewer still reported on GLM-5.3 means the catalog has not been
 refreshed: start the ZCode desktop app once, then re-run.
 
 The engine locates the bundled CLI (`zcode.cjs`) automatically on Windows
-(per-user and machine-wide installs), Linux (`/opt/ZCode`), and macOS
-(`/Applications` and `~/Applications`); a `zcode` found on PATH is only a
-last resort — on Linux that is the Electron desktop binary, which does not
-serve headless prompts. Nonstandard install location? Pass
-`--zcode-cli <path to zcode.cjs>`.
+(per-user and machine-wide installs), Linux (`/opt/ZCode`), macOS
+(`/Applications` and `~/Applications`), and `~/.zcode/cli/zcode.cjs`; a
+`zcode` found on PATH is only a last resort — on Linux that is the
+Electron desktop binary, which does not serve headless prompts.
+Nonstandard install location? Pass `--zcode-cli <path to zcode.cjs>`.
 
 **OS-keyring credentials (ZCode app 3.18.2+, handled automatically; 0.10.1).** The
 app migrates the shared login (`~/.zcode/v2/credentials.json`) to
@@ -157,6 +164,8 @@ agreed intent. Blocking objections loop through a headless fixer (default
 3 rounds); minors never block and are carried into the commit message. On
 a clean review the ENGINE commits each touched repo — as your git
 identity, no agent attribution, with a `countersign: verified` trailer.
+(With `--implementer glm` the commit takes exactly the paths the delegate
+run applied; your own unrelated edits, staged or not, stay uncommitted.)
 Push stays yours.
 
 **Plan mode (command):** work on a plan in a normal conversation — draft
@@ -172,12 +181,15 @@ repos and rules itself):
 - `--implement` — after consensus, claude implements the plan (acceptEdits)
   in the repos the agents identified. Refuses to touch a repo on
   main/master; changes stay uncommitted.
+- `--implementer glm` — with `--implement`: GLM implements in delegate
+  worktrees instead of claude (see [Delegate](#delegate)).
 - `--iterations N` — raise the per-invocation review cap (default 5; verify
-  rounds default 3).
-- `--repos A,B` — review against exactly these repos for this run. When the
-  plan lives in one of them and the project isn't known yet, the set is
-  remembered for that project (see below); on a known project it acts as a
-  one-off override and nothing is rewritten.
+  rounds default 3). The engine's own flag is `--max-iterations`.
+- `--link-repo <path>` — review against exactly these repos for this run;
+  repeat the flag per repo. When the plan lives in one of them and the
+  project isn't known yet, the set is remembered for that project (see
+  below); on a known project it acts as a one-off override and nothing is
+  rewritten.
 - `--strategy fresh|chained` — reviewer session policy (default `chained`).
   Chained: the reviewer resumes its own session every round — within a run
   and across re-runs — keeping prior rounds' context, which cuts per-round
@@ -233,10 +245,17 @@ repos and rules itself):
   the run report (`fork_decision`).
 - A pre-run cost estimate is logged before the loop starts; per-agent token
   totals are reported in the final summary.
-- Rate/quota hits back off exponentially; a spent window exits
-  `rate-limited` with all state persisted (plan snapshots, reviews,
-  sessions) — re-running later continues from the last iteration instead of
-  re-spending the earlier ones.
+- Rate/quota hits back off exponentially (`--max-retries`, default 2;
+  `--retry-base-delay`, default 30 seconds, doubling each retry); a spent
+  window exits `rate-limited` with all state persisted (plan snapshots,
+  reviews, sessions) — re-running later continues from the last iteration
+  instead of re-spending the earlier ones.
+- Every agent call has a per-call timeout, `--timeout` (default 1800
+  seconds, i.e. 30 minutes; `--heartbeat`, default 30 seconds, paces the
+  in-flight progress lines). Revise and fix calls re-emit or rework a whole
+  document, so their window grows with its size: one extra `--timeout` per
+  40,000 characters, capped at 6x. A call that hits the limit ends the run
+  with outcome `error`.
 - `--implement` is the budget-dominating pass; it is opt-in for that reason.
 
 ## Delegate
@@ -260,21 +279,25 @@ python3 scripts/delegate.py run --brief brief.md [--repo <path>]...
 
 Properties, in brief:
 
-- **Isolation.** Every run edits a dedicated git worktree per `--repo`;
-  the caller's tree is untouched until `apply` (which refuses overlapping
-  uncommitted changes), and nothing is ever committed or pushed by the
-  runner.
+- **Isolation.** Every run edits a dedicated git worktree per `--repo`
+  (default: the repo containing the current directory); the caller's tree
+  is untouched until `apply` (which refuses overlapping uncommitted changes
+  unless given `--force`), `clean` refuses while unapplied work remains in
+  the worktree (`--force` discards it), and nothing is ever committed or
+  pushed by the runner.
 - **Rules, told and enforced (best-effort).** A fixed preamble forbids
   history/branch operations, edits outside the worktree and reading
   secrets; a `git` shim first on GLM's PATH refuses `commit`, `push`,
   `stash`, `rebase`, `merge`, branch switches and friends outright. An
   absolute-path git call bypasses the shim — the report flags committed
-  work as `glm_committed` and the diff still covers it.
+  work as `glm_committed` and the diff still covers it. GLM itself runs in
+  ZCode's `yolo` permission mode by default (`--mode guarded|edit` narrows
+  it).
 - **Model and effort.** The headless CLI has no model/effort flag; the
   runner sets the model (default `GLM-5.4`; `--model GLM-5.3` or
   `GLM-5.3-Flash` picks the other models on the coding plans) and the
-  reasoning effort (default `high`) in the shared ZCode config files under
-  `~/.countersign/zcode-config.lock`, and restores the exact
+  reasoning effort (default `high`; `--effort`) in the shared ZCode config
+  files under `~/.countersign/zcode-config.lock`, and restores the exact
   originals on every exit path (a key another writer changed mid-run is
   left alone with a loud warning). Both are validated against the provider
   catalog the CLI will load, before anything is edited or spent: a catalog
@@ -288,10 +311,22 @@ Properties, in brief:
   times. A limit hit mid-run stops with outcome `rate-limited` plus the
   session id (`--on-limit wait` instead sleeps to the real reset time and
   continues). Both windows' shares are recorded before and after the run.
+  Without a key the pre-check is skipped (the report says so) and a limit
+  surfaces from the CLI's own error.
+- **Timeouts, setup and checks.** `--timeout` (default 3600 seconds, one
+  hour) bounds each GLM call and each setup or check command; countersign
+  passes its own per-call timeout through when it drives the runner.
+  `--setup "<cmd>"` runs in the worktree(s) before GLM starts, and a failed
+  setup stops the run before any tokens are spent. `--check "<cmd>"` runs
+  after GLM finishes; repeat per command, and prefix `<repo-name>:` to
+  scope one to a single repo. A failed check never changes the outcome —
+  it is reported for your review.
 - **One JSON line.** Every subcommand prints exactly one JSON line:
   outcome, per-repo file list (new files as `status: "A"`), GLM's reply,
   check results, `model_served`, quota, usage (the CLI's own token counts,
-  when it reports them) and warnings.
+  when it reports them) and warnings. Exit code 0 means `done` (for
+  `status`, that the run exists); `rate-limited`, `timeout`, `failed`,
+  `refused`, `interrupted` and `locked` all exit 2.
 
 Since 0.10.0 the engine can also delegate its implement step: with
 `--implement --implementer glm` GLM implements in the delegate worktree
@@ -312,7 +347,7 @@ Repo sets are per project, never per device. Resolution order:
    frontend pair), declare the set once:
 
    ```
-   /countersign plan.md --repos ~/Documents/ladderly_backend,~/Documents/ladderly_frontend
+   /countersign plan.md --link-repo ~/Documents/ladderly_backend --link-repo ~/Documents/ladderly_frontend
    ```
 
    The set is saved to `~/.countersign/config.json` and matched by
@@ -345,8 +380,9 @@ Repo sets are per project, never per device. Resolution order:
 If the repo containing the plan has `agent-review-rules.md` at its root,
 those rules are added to the built-in invariants (test-coverage rationale,
 no direct production rollout, no unverified repo assumptions) and
-violations are always blocking. See the Ladderly backend repo for an
-example.
+violations are always blocking. `--review-rules <file>` names a rules file
+explicitly; `--replace-default-rules` uses it alone instead of on top of
+the built-ins. See the Ladderly backend repo for an example.
 
 ## Repo layout
 
@@ -362,6 +398,10 @@ example.
 | `tests/run_e2e.py` | End-to-end engine test with stub agents (zero model spend): `python3 tests/run_e2e.py` |
 | `tests/test_zcode_keyring_launch.py` | Unit tests for the os-keyring launch-dir shim against a fake app layout incl. a format-true asar (zero model spend): `python3 tests/test_zcode_keyring_launch.py` |
 | `tests/test_zcode_catalog.py` | Unit tests for the provider-catalog resolution (highest revision wins, ties and unreadable copies, endpoint scoping, the env pin) and the rule resolution that mirrors the CLI (zero model spend): `python3 tests/test_zcode_catalog.py` |
+| `tests/stub_claude.py`, `tests/stub_zcode.py` | The fake `claude` and `zcode` CLIs the two e2e harnesses drive, scripted by prompt and environment variable; not run directly. |
+| `examples/` | Two miniature plans for a health endpoint: `mini-plan.md` deploys straight to production with no new tests, `mini-plan2.md` adds a pricing decision only the human can make. |
+| `docs/plans/` | Design docs: the countersign skill, the GLM delegate plan with a dated addendum, and a proposed Gemini reviewer that would take a Google API key. That last one is a plan only - no Gemini or Google API key support is implemented. |
+| `docs/zai-support-report-2026-10-19.md` | Support report to z.ai on the headless CLI's `project_token_login_failed` login failure. |
 
 ## Migrating from the terminal launcher (v0.1)
 
@@ -379,8 +419,10 @@ workspaces under `~/.countersign/ws/` are reused as-is by the plugin.
 - The engine commits as the user's git identity with no agent attribution;
   reviewer minor notes ride the commit message for the record.
 - API keys are never written to logs, stdout, or files.
-- Unparseable reviewer output is treated as a blocking objection, never
-  approval - and in verify mode, an unreadable review refuses to commit.
+- Unparseable reviewer output is never approval: a reply that is not valid
+  JSON is re-asked once with a stricter instruction (`--review-parse-retries`,
+  default 1), and if it is still unreadable it counts as a blocking
+  objection - and in verify mode, an unreadable review refuses to commit.
 - Plan revisions are written atomically (temp file + rename): a run killed
   mid-write leaves the previous version or the new one, never a truncated mix.
 - A run killed by SIGTERM/SIGHUP unwinds cleanly (`interrupted`, lock
