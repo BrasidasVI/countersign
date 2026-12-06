@@ -107,7 +107,11 @@ DEFAULT_MAX_ITERATIONS = 5
 DEFAULT_VERIFY_ITERATIONS = 3
 VERIFY_DIFF_ATTACH_CAP_CHARS = 120_000   # above this, the diff is reviewed per file
 COMMIT_TRAILER = "countersign: verified"
-DEFAULT_TIMEOUT_SECS = 900
+DEFAULT_TIMEOUT_SECS = 1800
+# DEFAULT_TIMEOUT_SECS is per agent call, and the revise/fix windows are
+# multiples of it (REVISE_TIMEOUT_*). 900 killed live GLM-5.4 reviews at the
+# 15-min mark (measured 2026-12-04: review rounds 6-25 min, backend implement
+# passes 27-29 min).
 
 # The ZCode-CLI helper layer (resolver, provider env, healing, model/effort
 # descriptors, rate-limit markers, heartbeat-wrapped _run, JSON/usage
