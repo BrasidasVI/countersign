@@ -103,7 +103,7 @@ EXIT_DONE = 0
 EXIT_ERR = 2
 
 QUOTA_ENDPOINT_DEFAULT = "https://api.z.ai/api/monitor/usage/quota/limit"
-DEFAULT_TIMEOUT_SECS = 900
+DEFAULT_TIMEOUT_SECS = 3600           # per GLM call; countersign passes its own --timeout
 DEFAULT_MODEL = ZCODE_DEFAULT_MODEL
 # what `--model` accepts: the current default first, then the models the
 # coding plans still serve alongside it
