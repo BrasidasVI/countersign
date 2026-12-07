@@ -55,8 +55,14 @@ def _preview_cmd(cmd: list[str]) -> str:
     return " ".join(cmd[:2]) + f" ... ({len(cmd)} args)"
 
 
-def _run(cmd: list[str], *, timeout: int, cwd: Path, env_extra: dict, stdin_text: str = "") -> subprocess.CompletedProcess:
+def _run(cmd: list[str], *, timeout: int, cwd: Path, env_extra: dict, stdin_text: str = "",
+         env_drop: "tuple | list" = ()) -> subprocess.CompletedProcess:
     env = os.environ.copy()
+    # env_drop removes inherited variables from the child only (the agy path
+    # drops the ones that would switch its sign-in or billing); the parent's
+    # environment is never touched.
+    for name in env_drop or ():
+        env.pop(name, None)
     env.update(env_extra)
     # Heartbeat: a long model call (reviews, revise passes, implement passes) can
     # run for minutes with the parent silent; periodic progress lines make a live

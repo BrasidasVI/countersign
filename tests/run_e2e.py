@@ -72,6 +72,7 @@ def run_engine(plan, repos, extra=(), stub_mode="revise", no_fork=True,
                CS_DISABLE_POWERSHELL_JUNCTION="1")  # unused; placeholder symmetry
     env.update(env_extra or {})
     cmd = [PY, str(ENGINE), str(plan),
+           "--reviewer", "glm",
            "--claude-cli", str(STUB_CLAUDE), "--zcode-cli", str(STUB_ZCODE),
            "--heartbeat", "0", "--max-retries", "0"]
     if no_fork:
