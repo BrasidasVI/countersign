@@ -57,7 +57,15 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from agy_readonly_guard import DENY_OUTSIDE, DENY_TOOL, READONLY_TOOLS  # noqa: E402
+from agy_readonly_guard import (  # noqa: E402
+    DENY_OUTSIDE,
+    DENY_OUTSIDE_WRITE,
+    DENY_PROTECTED,
+    DENY_TOOL,
+    DENY_TOOL_WRITE,
+    READONLY_TOOLS,
+    WRITE_TOOLS,
+)
 from zcode_common import (  # noqa: E402
     OrchestratorError,
     _loads_cli_json,
@@ -102,6 +110,17 @@ PER_CALL_SETTINGS = {
     "allowNonWorkspaceAccess": False,
 }
 
+# Measured against agy 1.5.26 (`agy -p /config --mode accept-edits --settings ...`):
+# accept-edits with request-review permits workspace edits that the write-scoped
+# PreToolUse hook approves, while keeping AI credits and non-workspace access off
+# and never using --dangerously-skip-permissions.
+PER_CALL_WRITE_SETTINGS = {
+    "agentMode": "accept-edits",
+    "toolPermission": "request-review",
+    "useG1Credits": False,
+    "allowNonWorkspaceAccess": False,
+}
+
 # What a session's tool list (init.tools) calls the tools the model names the
 # legacy way in its tool calls. Only for comparing the two.
 LEGACY_TOOL_NAMES = {"read_file": "view_file", "write_file": "write_to_file",
@@ -115,6 +134,7 @@ AUTH_SWITCH_ENV_PREFIX = "AGY_LLM_GATEWAY_"
 AGY_ENV = {"AGY_CLI_DISABLE_AUTO_UPDATE": "1"}
 
 GUARD_HOOK_NAME = "countersign-readonly"
+GUARD_WRITE_HOOK_NAME = "countersign-write"
 GUARD_TIMEOUT_SECS = 10
 # `--print-timeout` ends the turn as a classified failure with its partial
 # response; the kill timeout is the backstop for a CLI that ignores it.
@@ -418,18 +438,23 @@ def effective_config(cmd: list, cwd: Path) -> dict:
 GUARD_SCRIPT = Path(__file__).resolve().parent / "agy_readonly_guard.py"
 
 
-def guard_command(log_path: Path) -> str:
+def guard_command(log_path: Path, mode: str = "readonly") -> str:
     """The one-line command in hooks.json: the guard, on this interpreter."""
-    return " ".join(shlex.quote(p) for p in (sys.executable, str(GUARD_SCRIPT), str(log_path)))
+    parts = [sys.executable, str(GUARD_SCRIPT)]
+    if mode != "readonly":
+        parts += ["--mode", mode]
+    parts.append(str(log_path))
+    return " ".join(shlex.quote(p) for p in parts)
 
 
-def write_guard_hook(root: Path, log_path: Path) -> str:
+def write_guard_hook(root: Path, log_path: Path, mode: str = "readonly") -> str:
     """Write <root>/.agents/hooks.json with the guard as its one hook and
     return the command it carries. `agy` loads the file from its working
     directory (measured: a git root or a plain directory both work, a nested
-    checkout does not), which is why the reviewer's cwd is always `root`."""
-    command = guard_command(log_path)
-    hooks = {GUARD_HOOK_NAME: {"PreToolUse": [{
+    checkout does not), which is why the agent's cwd is always `root`."""
+    command = guard_command(log_path, mode=mode)
+    hook_name = GUARD_WRITE_HOOK_NAME if mode == "write" else GUARD_HOOK_NAME
+    hooks = {hook_name: {"PreToolUse": [{
         "matcher": "*",
         "hooks": [{"type": "command", "timeout": GUARD_TIMEOUT_SECS, "command": command}],
     }]}}
@@ -439,8 +464,9 @@ def write_guard_hook(root: Path, log_path: Path) -> str:
     return command
 
 
-def guard_status(cmd: list, cwd: Path, expected_command: str) -> tuple:
-    """(loaded, detail) from `agy -p /hooks`, run in the review workspace.
+def guard_status(cmd: list, cwd: Path, expected_command: str,
+                 hook_name: str = GUARD_HOOK_NAME) -> tuple:
+    """(loaded, detail) from `agy -p /hooks`, run in the workspace.
 
     The hook must be listed, enabled, loaded from THIS workspace's
     .agents/hooks.json, and carrying the command countersign wrote - a hook
@@ -450,7 +476,7 @@ def guard_status(cmd: list, cwd: Path, expected_command: str) -> tuple:
     hooks = run_slash(cmd, "hooks", cwd).get("hooks") or []
     wanted = (Path(cwd) / ".agents" / "hooks.json").resolve()
     for h in hooks if isinstance(hooks, list) else []:
-        if not isinstance(h, dict) or h.get("name") != GUARD_HOOK_NAME:
+        if not isinstance(h, dict) or h.get("name") != hook_name:
             continue
         if not h.get("enabled", True):
             return False, "it is disabled"
@@ -523,7 +549,8 @@ def check_cli(cmd: list, model_setting: Optional[str], effort: str,
 
 
 def check_workspace(env: AgyEnv, cmd: list, *, cwd: Path, guard_cmd: str,
-                    strict: bool, listings: bool = False) -> AgyEnv:
+                    strict: bool, listings: bool = False,
+                    hook_name: str = GUARD_HOOK_NAME) -> AgyEnv:
     """The gates that need the review workspace: the effective settings,
     the guard loaded from it, and the quota baseline.
 
@@ -547,15 +574,16 @@ def check_workspace(env: AgyEnv, cmd: list, *, cwd: Path, guard_cmd: str,
             except OrchestratorError as e:
                 env.warnings.append(f"`agy -p /{name}` failed: {e}")
     try:
-        loaded, detail = guard_status(cmd, cwd, guard_cmd)
+        loaded, detail = guard_status(cmd, cwd, guard_cmd, hook_name=hook_name)
         if loaded:
             env.guard_source = detail
         else:
+            label = ("read-only guard hook" if hook_name == GUARD_HOOK_NAME
+                     else f"write guard hook ({hook_name})")
             env.failures.append(
-                "the read-only guard hook is not protecting this review workspace: "
-                f"{detail}. Without it nothing stops a reviewer tool call before it "
-                "runs (the read-only checkout only covers files under the workspace), "
-                "so the run refuses; re-run to rewrite .agents/hooks.json")
+                f"the {label} is not protecting this review workspace: "
+                f"{detail}. Without it nothing stops a tool call before it "
+                "runs, so the run refuses; re-run to rewrite .agents/hooks.json")
     except OrchestratorError as e:
         env.failures.append(f"could not ask agy which hooks are loaded: {e}")
     env.quota = read_quota(cmd, cwd)
@@ -1006,8 +1034,167 @@ class ReviewWorkspace:
         return notes
 
 
+class WriteWorkspace:
+    """Isolated writable worktree workspace for Gemini implementation and
+    Gemini audit-fix passes.
+
+    <root>/.agents/hooks.json   write-scoped guard (locked read-only on disk)
+    <root>/countersign/<name>   placed plan / fix-plan files (locked read-only)
+    <root>/<repo name>/         writable detached git worktree per target repo
+    The owner's checkout is NEVER edited while Gemini runs; only explicit
+    apply (or a verified audit) lands changes into the owner's tree.
+    """
+
+    OWN_DIR = "countersign"
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.worktrees: dict = {}     # resolved owner repo -> worktree path
+        self.bases: dict = {}         # resolved owner repo -> base commit sha
+        self._placed: dict = {}
+
+    @classmethod
+    def for_run(cls, prefix: str, key_parts: list) -> "WriteWorkspace":
+        key = hashlib.md5("|".join(sorted(key_parts)).encode()).hexdigest()[:10]
+        return cls(Path.home() / ".countersign" / "wt" / f"{prefix}-{key}")
+
+    def ref(self, name: str) -> str:
+        return f"{self.OWN_DIR}/{name}"
+
+    def _chmod_ours(self, writable: bool) -> None:
+        skip = {w.resolve() for w in self.worktrees.values()}
+        for name in (".agents", self.OWN_DIR):
+            p = self.root / name
+            if p.exists() and p.resolve() not in skip:
+                ReviewWorkspace._chmod_tree(ReviewWorkspace(self.root), p, writable)
+
+    def ensure(self, repos: list, *, reset: bool = False,
+               seed_diffs: Optional[dict] = None) -> list:
+        """Create or reuse writable detached worktrees for `repos`.
+
+        When `seed_diffs` maps resolved repo -> git diff text (e.g. Claude's
+        uncommitted working-tree changes before Gemini applies an audit fix),
+        the diff is applied onto a clean checkout and recorded as a temporary
+        snapshot commit so `diff_since_base()` isolates the auditor's fix.
+        """
+        if os.name == "nt":
+            raise OrchestratorError(
+                "Gemini write workspace is not supported on Windows yet "
+                "(POSIX hook). Use --implementer claude or glm there.")
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._chmod_ours(True)
+        notes = []
+        taken: dict = {}
+        for repo in repos:
+            repo = Path(repo).resolve()
+            common = _git_common_dir(repo)
+            head = (_git(repo, "rev-parse", "--verify", "HEAD", check=False).strip()
+                    if common else "")
+            if not head:
+                raise OrchestratorError(
+                    f"{repo} has no committed revision: Gemini needs a committed "
+                    "HEAD to branch a worktree from")
+            name, n = repo.name, 2
+            while name in taken and taken[name] != repo:
+                name, n = f"{repo.name}-{n}", n + 1
+            taken[name] = repo
+            wt = self.root / name
+            if wt.is_symlink():
+                wt.unlink()
+            if wt.exists() and _git_common_dir(wt) != common:
+                shutil.rmtree(wt, ignore_errors=True)
+            if not wt.exists():
+                _git(repo, "worktree", "add", "--force", "--detach", str(wt), head)
+                notes.append(f"{name}: checked out {repo.name}@{head[:10]} (writable worktree)")
+            elif reset:
+                _git(wt, "checkout", "--detach", head)
+                _git(wt, "checkout", "--", ".")
+                _git(wt, "clean", "-fdx")
+                notes.append(f"{name}: reset worktree to {repo.name}@{head[:10]}")
+            base_sha = _git(wt, "rev-parse", "HEAD").strip()
+            if seed_diffs and repo in seed_diffs and seed_diffs[repo].strip():
+                proc = subprocess.run(
+                    ["git", "-C", str(wt), "apply", "--whitespace=nowarn", "-"],
+                    input=seed_diffs[repo], capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=60,
+                )
+                if proc.returncode != 0:
+                    raise OrchestratorError(
+                        f"could not seed audit-fix worktree for {repo.name}: "
+                        f"{(proc.stderr or proc.stdout).strip()[:300]}")
+                _git(wt, "add", "-A")
+                _git(wt, "-c", "user.name=countersign-temp",
+                     "-c", "user.email=countersign@local",
+                     "commit", "--allow-empty", "--no-verify",
+                     "-m", "countersign pre-fix baseline")
+                base_sha = _git(wt, "rev-parse", "HEAD").strip()
+                notes.append(f"{name}: seeded uncommitted working-tree state as pre-fix base {base_sha[:10]}")
+            self.worktrees[repo] = wt
+            self.bases[repo] = base_sha
+        return notes
+
+    def write_guard(self, log_path: Path) -> str:
+        self._chmod_ours(True)
+        cmd = write_guard_hook(self.root, log_path, mode="write")
+        self._chmod_ours(False)
+        return cmd
+
+    def place(self, source: Path, name: Optional[str] = None) -> str:
+        source = Path(source)
+        if name is None:
+            name = self._placed.get(source) or source.name
+        dest = self.root / self.OWN_DIR / name
+        self._chmod_ours(True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, dest)
+        self._chmod_ours(False)
+        self._placed[source] = name
+        return self.ref(name)
+
+    def write_text(self, name: str, text: str) -> str:
+        dest = self.root / self.OWN_DIR / name
+        self._chmod_ours(True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text, encoding="utf-8")
+        self._chmod_ours(False)
+        return self.ref(name)
+
+    def collect_diffs(self) -> list:
+        """Per-repo base..working-tree diff across all worktrees."""
+        out = []
+        for repo, wt in self.worktrees.items():
+            base = self.bases.get(repo) or _git(wt, "rev-parse", "HEAD").strip()
+            _git(wt, "add", "-A", "-N", "--", ".")
+            diff = _git(wt, "diff", "--binary", base, "--", ".")
+            names = [ln.strip() for ln in _git(
+                wt, "diff", "--name-only", base, "--", ".").splitlines() if ln.strip()]
+            out.append({
+                "repo": repo, "worktree": wt, "base": base,
+                "diff": diff, "paths": names,
+            })
+        return out
+
+    def remove(self) -> list:
+        notes = []
+        try:
+            self._chmod_ours(True)
+        except OrchestratorError as e:
+            notes.append(str(e))
+        for repo, wt in list(self.worktrees.items()):
+            if Path(repo).is_dir():
+                if wt.exists():
+                    _git(repo, "worktree", "remove", "--force", str(wt), check=False)
+                _git(repo, "worktree", "prune", check=False)
+        shutil.rmtree(self.root, ignore_errors=True)
+        if self.root.exists():
+            notes.append(f"could not remove write workspace {self.root}")
+        self.worktrees.clear()
+        self.bases.clear()
+        return notes
+
+
 # --------------------------------------------------------------------------
-# Verdict schema: what `finish` must return
+# Verdict & audit schemas: what `finish` must return
 # --------------------------------------------------------------------------
 
 # The fields parse_verdict reads, nothing more. The root must be
@@ -1036,10 +1223,75 @@ VERDICT_SCHEMA = {
                  "fyi_notes", "repos_touched", "summary"],
 }
 
+DELIBERATION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "findings": {"type": "array", "items": {"type": "object", "properties": {
+            "id": {"type": "string"},
+            "stance": {"type": "string", "enum": ["agree", "dispute", "refine"]},
+            "rationale": {"type": "string"},
+            "proposed_fix": {"type": "string"},
+        }, "required": ["id", "stance", "rationale", "proposed_fix"]}},
+        "open_questions": {"type": "array", "items": {"type": "object", "properties": {
+            "question": {"type": "string"},
+            "why": {"type": "string"},
+            "options": {"type": "array", "items": {"type": "string"}},
+            "recommendation": {"type": "string"},
+        }, "required": ["question", "why", "options", "recommendation"]}},
+        "summary": {"type": "string"},
+    },
+    "required": ["findings", "open_questions", "summary"],
+}
 
-def write_schema(directory: Path, schema: Optional[dict] = None) -> Path:
+AUDIT_DELIBERATION_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "resolved": {"type": "boolean"},
+        "agreed_fixes": {"type": "array", "items": {"type": "object", "properties": {
+            "id": {"type": "string"},
+            "target_files": {"type": "array", "items": {"type": "string"}},
+            "description": {"type": "string"},
+            "verification": {"type": "string"},
+        }, "required": ["id", "target_files", "description", "verification"]}},
+        "unresolved": {"type": "array", "items": {"type": "object", "properties": {
+            "id": {"type": "string"},
+            "point": {"type": "string"},
+            "rationale": {"type": "string"},
+        }, "required": ["id", "point", "rationale"]}},
+        "open_questions": {"type": "array", "items": {"type": "object", "properties": {
+            "question": {"type": "string"},
+            "why": {"type": "string"},
+            "options": {"type": "array", "items": {"type": "string"}},
+            "recommendation": {"type": "string"},
+        }, "required": ["question", "why", "options", "recommendation"]}},
+        "summary": {"type": "string"},
+    },
+    "required": ["resolved", "agreed_fixes", "unresolved", "open_questions", "summary"],
+}
+
+FIX_CHECK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["agree", "disagree"]},
+        "matches_fix_plan": {"type": "boolean"},
+        "agreements": {"type": "array", "items": {"type": "string"}},
+        "disagreements": {"type": "array", "items": {"type": "object", "properties": {
+            "point": {"type": "string"},
+            "reason": {"type": "string"},
+            "suggested_resolution": {"type": "string"},
+        }, "required": ["point", "reason", "suggested_resolution"]}},
+        "lessons_learned": {"type": "array", "items": {"type": "string"}},
+        "summary": {"type": "string"},
+    },
+    "required": ["verdict", "matches_fix_plan", "agreements", "disagreements",
+                 "lessons_learned", "summary"],
+}
+
+
+def write_schema(directory: Path, schema: Optional[dict] = None,
+                 filename: str = "agy-verdict-schema.json") -> Path:
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "agy-verdict-schema.json"
+    path = directory / filename
     path.write_text(json.dumps(schema or VERDICT_SCHEMA, indent=1) + "\n", encoding="utf-8")
     return path
 
@@ -1070,14 +1322,14 @@ class AgyResult:
 
 def build_command(cmd: list, prompt: str, *, model: str, schema_path: Optional[Path],
                   conversation_id: Optional[str], timeout: int,
-                  settings: Optional[dict] = None) -> list:
-    """The argv of one review round.
+                  settings: Optional[dict] = None, mode: str = "plan") -> list:
+    """The argv of one `agy -p` call.
 
     `-p` takes the very next token as its prompt (and never reads stdin:
     `-p -` sends a one-character prompt), so the prompt follows it directly
     and every other flag comes after. stream-json rather than json: its init
     event carries the model that served the call, and its step_update events
-    the tool trail. --mode plan is sent twice, as itself and as agentMode.
+    the tool trail. --mode is sent twice, as itself and as agentMode.
     Never --dangerously-skip-permissions, never --disable-slash-commands (plan
     mode is a slash-command expansion).
     """
@@ -1086,8 +1338,9 @@ def build_command(cmd: list, prompt: str, *, model: str, schema_path: Optional[P
         argv += ["--json-schema", str(schema_path)]
     if conversation_id:
         argv += ["--conversation", conversation_id]
-    argv += ["--mode", "plan",
-             "--settings", json.dumps(settings or PER_CALL_SETTINGS),
+    default_settings = PER_CALL_WRITE_SETTINGS if mode == "accept-edits" else PER_CALL_SETTINGS
+    argv += ["--mode", mode,
+             "--settings", json.dumps(settings or default_settings),
              "--print-timeout", f"{int(timeout)}s"]
     return argv
 
@@ -1158,14 +1411,17 @@ def classify(error_text: str, stderr_text: str, returncode: int,
 
 
 def _denial_category(message: str) -> str:
-    if DENY_OUTSIDE in message:
+    if DENY_PROTECTED in message:
+        return "protected"
+    if DENY_OUTSIDE in message or DENY_OUTSIDE_WRITE in message:
         return "outside"
-    if DENY_TOOL in message:
+    if DENY_TOOL in message or DENY_TOOL_WRITE in message:
         return "tool"
     return "payload"           # the guard could not read the call: misconfiguration
 
 
-def map_result(proc, *, requested_model: str, timeout: int) -> AgyResult:
+def map_result(proc, *, requested_model: str, timeout: int,
+               allowed_tools=READONLY_TOOLS) -> AgyResult:
     """Turn a finished process into an AgyResult (the envelope mapping)."""
     res = AgyResult()
     events = parse_stream(proc.stdout)
@@ -1266,11 +1522,11 @@ def map_result(proc, *, requested_model: str, timeout: int) -> AgyResult:
     # workspace" (it could not read the payload), or agy's permission layer
     # denied one and no verdict came out of the turn.
     unreadable = sorted({str(d.get("name")) for d in res.tool_denials
-                         if d.get("name") in READONLY_TOOLS
+                         if d.get("name") in allowed_tools
                          and ((d["by"] == "hook" and d.get("category") == "payload")
                               or d["by"] == "permission")})
     res.contaminated = any(
-        d["by"] == "hook" and d.get("name") in READONLY_TOOLS
+        d["by"] == "hook" and d.get("name") in allowed_tools
         and d.get("category") == "payload" for d in res.tool_denials) or (
         bool(unreadable) and not isinstance(structured, dict))
 
@@ -1283,7 +1539,7 @@ def map_result(proc, *, requested_model: str, timeout: int) -> AgyResult:
         res.ok, res.failure = False, "contaminated"
         blocked_by = [str(d.get("name")) for d in res.tool_denials
                       if d["by"] == "hook" and d.get("category") == "payload"
-                      and d.get("name") in READONLY_TOOLS]
+                      and d.get("name") in allowed_tools]
         if blocked_by:
             text = ("the read-only guard denied " + ", ".join(sorted(set(blocked_by)))
                     + ", a tool it exists to allow")
@@ -1318,11 +1574,12 @@ def map_result(proc, *, requested_model: str, timeout: int) -> AgyResult:
 
 def call_agy(prompt: str, *, cmd: list, cwd: Path, model: str,
              schema_path: Optional[Path] = None, conversation_id: Optional[str] = None,
-             timeout: int, settings: Optional[dict] = None) -> AgyResult:
-    """One review round: one whole `agy -p` call with the whole task."""
+             timeout: int, settings: Optional[dict] = None,
+             mode: str = "plan") -> AgyResult:
+    """One `agy -p` call with the whole task."""
     argv = build_command(cmd, prompt, model=model, schema_path=schema_path,
                          conversation_id=conversation_id, timeout=timeout,
-                         settings=settings)
+                         settings=settings, mode=mode)
     try:
         proc = _run(argv, timeout=timeout + KILL_GRACE_SECS, cwd=cwd,
                     env_extra=dict(AGY_ENV), stdin_text="", env_drop=env_drop())
@@ -1333,4 +1590,5 @@ def call_agy(prompt: str, *, cmd: list, cwd: Path, model: str,
                     f"{timeout + KILL_GRACE_SECS}s" if killed else
                     f"could not run the Antigravity CLI: {e}"),
             failure="timeout" if killed else "launch")
-    return map_result(proc, requested_model=model, timeout=timeout)
+    allowed = WRITE_TOOLS if mode == "accept-edits" else READONLY_TOOLS
+    return map_result(proc, requested_model=model, timeout=timeout, allowed_tools=allowed)

@@ -1,55 +1,72 @@
 # countersign
 
-A Claude Code plugin for two-agent consensus with a headless ZCode (GLM)
-reviewer. Two entry points:
+A Claude Code plugin (with host-agnostic engine roles ready for future
+Antigravity CLI invocation) for **Conductor-supervised opt-in plan review,
+role-routed implementation, and deliberative audit** across Gemini (via
+headless Antigravity CLI `agy -p`), Claude Code (`claude -p`), and GLM (via
+headless ZCode CLI).
 
-- **countersign skill — the default path.** When you ask your session to
-  "implement <discussed change> using countersign", the session derives a
-  short intent doc from the conversation, the consensus loop hardens it,
-  the session implements on a feature branch, and a headless verify stage
-  reviews the diff against the agreed intent, fixes blocking objections,
-  and commits (branch-guarded). Chat to verified commit without leaving
-  the conversation.
-- **`/countersign` command — plan mode, opt-in.** Dual-agent consensus on
-  a planning document BEFORE implementation: the interactive session
-  (drafter of record) writes a plan; GLM reviews it headlessly; a headless
-  claude session applies each revision — back and forth, fully self-driven,
-  until the reviewer approves with zero outstanding objections. For
-  design-heavy changes: architecture, data models, API contracts, security
-  boundaries, migrations.
+Three strictly **opt-in stages** — nothing chains silently:
+
+- **Stage 1 — Review (`/countersign` or explicit review request).**
+  Gemini via headless Antigravity CLI (`agy -p`) reviews the plan by default
+  (GLM or Claude selectable); headless Claude revises. After **every round**,
+  control returns to the invoking session (**Conductor**, `--step`), which
+  weighs whether the review is catching substantive issues or digressing into
+  nitpicking, forwards its decision-making to the user (valuable findings
+  caught when continuing; a short bullet list of nit types when ending early),
+  and can end review early (`--end-review`).
+- **Stage 2 — Implement (`--stage implement`, explicit request only).**
+  Defaults to the **Drafter** (the agent that wrote the plan — Claude Code by
+  default). To route implementation to another model or to the reviewer, name
+  the model (`gemini`, `glm`, `claude`), company/tool (`google`, `antigravity`,
+  `agy`, `z.ai`, `zcode`, `anthropic`), or role (`reviewer`, `drafter`).
+  Gemini and GLM run in isolated git worktrees (leaving your checkout untouched
+  until applied or committed by a clean audit).
+- **Stage 3 — Audit (`--stage audit`, explicit request only).**
+  Who audits is determined strictly by **who implemented** — **hard rule: the
+  implementer can never also be the auditor** (`claude` implemented → reviewer
+  audits; `gemini`/`glm` implemented → `claude` audits). Four phases run
+  non-blockingly once requested (escalating only on product decisions,
+  deadlocks, disputes, or major findings):
+  1. **Report** findings read-only (`audit-findings-vNN.json`),
+  2. **Deliberate** between auditor and implementer to consensus on the fix
+     (`audit-fix-plan.json`),
+  3. **Auditor applies ONLY the agreed fix** in an isolated/snapshotted
+     worktree (`audit-fix-vNN.patch`),
+  4. **Implementer checks the fix** read-only (resuming its session when
+     available) to confirm agreement and record `lessons_learned`
+     (`audit-lessons.json`). On agreement, the engine applies the verified diff
+     and **auto-commits** on the feature branch (`countersign: verified`
+     trailer, never on `main`/`master`, never pushing; `--no-commit` opts out).
 - **delegate skill — spend GLM's tokens, keep Claude's judgment.** Hand a
-  well-specified implementation task (a plan section, tests from a spec,
-  mechanical refactors, boilerplate) to GLM through the headless ZCode CLI
-  (see [Delegate](#delegate)). GLM works in an isolated worktree; you
-  review the diff and only then apply it. Since 0.10.0 the countersign
-  implement step itself can be delegated: `--implementer glm` has GLM
-  implement and Claude review (the reverse of the default).
+  well-specified implementation task to GLM through the headless ZCode CLI
+  (see [Delegate](#delegate)).
 
 ```
-skill flow (default):
+Three opt-in stages (nothing chains unless requested):
 
-  chat discussion -> "implement using countersign"
-        |
-        v
-  intent doc (derived from the chat, ~50 lines)
-        |
-        v
-  consensus loop: GLM reviews <-> headless claude revises --> agreed intent
-        |                     (product questions stop for YOU)
-        v
-  session implements on a feature branch
-        |
-        v
-  verify stage: GLM reviews the diff AGAINST the intent
-        |            blocking objections -> headless fixer -> re-review
-        v
-  engine commits (never on main/master); you push
-
-plan mode (/countersign): your planning doc -> consensus loop -> final plan
+  Plan (authored by Drafter, default Claude Code)
+    |
+    +--> [if Review requested]     Stage 1: Review (--stage review --step)
+    |                              Reviewer (Gemini/agy) <-> Drafter
+    |                              Conductor checks in EVERY round:
+    |                                continue (forward catches) | end early (nit bullets)
+    |
+    +--> [if Implement requested]  Stage 2: Implement (--stage implement)
+    |                              Default = Drafter; or named model/company/role
+    |                              (claude | gemini | glm | reviewer) -> impl-state.json
+    |
+    +--> [if Audit requested]      Stage 3: Audit (--stage audit; Auditor != Implementer)
+                                   A. Report findings (read-only)
+                                   B. Deliberate to fix consensus (audit-fix-plan.json)
+                                   C. Auditor applies agreed fix (isolated/snapshotted worktree)
+                                   D. Implementer checks fix & records lessons_learned
+                                   -> auto-commit on feature branch (never main/master; you push)
 ```
 
-In plan mode and in the implement flow, product decisions escalate to you
-in the chat; nothing is ever pushed.
+Product/direction decisions always escalate to you in chat; `git push` is never
+automated.
 
 ## Install
 
@@ -388,19 +405,26 @@ the built-ins. See the Ladderly backend repo for an example.
 
 | Path | Purpose |
 |---|---|
-| `skills/countersign/SKILL.md` | The countersign skill: intent doc -> consensus -> implement -> verify -> commit. The default entry point, model-triggered. |
-| `commands/countersign.md` | The `/countersign` command: plan-consensus mode. Instructions the interactive session follows. |
-| `scripts/countersign_loop.py` | The engine: agent invocation, verdict parsing, retries/rate limits, verify + commit gate. Full design doc in its docstring. |
+| `skills/countersign/SKILL.md` | The countersign skill: opt-in Review (Conductor check-in), role-routed Implement, and 4-phase deliberative Audit. |
+| `commands/countersign.md` | The `/countersign` command: opt-in stepped plan review with per-round Conductor check-in. |
+| `scripts/countersign_loop.py` | The engine CLI: role resolution, agent invocation, retries/rate limits, lock/signal handling, and stage dispatch. |
+| `scripts/pipeline_roles.py` | Role & target alias resolver (`drafter`, `reviewer`, model/company names), hard no-self-audit check, state persistence (`review-state.json`, `impl-state.json`, `audit-state.json`, `audit-lessons.json`), and deliberative audit prompts/parsers. |
+| `scripts/pipeline_stages.py` | Stepped Conductor review, role-routed implementation (incl. Gemini isolated worktrees), and 4-phase deliberative audit. |
+| `scripts/agy_client.py` | Headless Antigravity CLI (`agy -p`) adapter: catalog/model resolution, quota tracking, read-only `ReviewWorkspace`, isolated `WriteWorkspace`, and structured output schemas. |
+| `scripts/agy_readonly_guard.py` | `PreToolUse` allowlist guard for `agy` (`--mode readonly` for reviews/audits; `--mode write` for worktree-confined edits blocking `.git`, `.agents`, `.gemini`, secrets, and `run_command`). |
 | `scripts/zcode_common.py` | Shared ZCode-CLI helper layer (resolver, provider env, healing, model/effort descriptors, rate-limit markers, heartbeat-wrapped subprocess run, JSON/usage extraction) used by the engine and the delegate runner. |
 | `scripts/delegate.py` | The delegate runner: one GLM task per isolated worktree, git shim, model/effort under lock, z.ai quota pre-check, one JSON line. |
 | `skills/delegate/SKILL.md` | The delegate skill: brief template, running the runner, the mandatory review, apply/clean. |
+| `tests/test_role_routing.py` | Unit tests for role/company/model alias resolution, hard no-self-audit enforcement, Conductor briefs, and deliberation/fix-check parsers (zero model spend): `python3 tests/test_role_routing.py` |
+| `tests/run_pipeline_e2e.py` | End-to-end tests for stepped Conductor review, Gemini isolated implementer, 4-phase deliberative audit (both directions + dispute + self-audit refusal), and `--drafter gemini` host portability (zero model spend): `python3 tests/run_pipeline_e2e.py` |
+| `tests/test_agy_hook.py`, `tests/test_agy_client.py`, `tests/run_gemini_e2e.py` | Unit & E2E suites for the Antigravity CLI guard (readonly + write modes), client, and Gemini reviewer (zero model spend). |
 | `tests/run_delegate_e2e.py` | Delegate runner e2e test with a stub ZCode (zero model spend): `python3 tests/run_delegate_e2e.py` |
 | `tests/run_e2e.py` | End-to-end engine test with stub agents (zero model spend): `python3 tests/run_e2e.py` |
 | `tests/test_zcode_keyring_launch.py` | Unit tests for the os-keyring launch-dir shim against a fake app layout incl. a format-true asar (zero model spend): `python3 tests/test_zcode_keyring_launch.py` |
 | `tests/test_zcode_catalog.py` | Unit tests for the provider-catalog resolution (highest revision wins, ties and unreadable copies, endpoint scoping, the env pin) and the rule resolution that mirrors the CLI (zero model spend): `python3 tests/test_zcode_catalog.py` |
-| `tests/stub_claude.py`, `tests/stub_zcode.py` | The fake `claude` and `zcode` CLIs the two e2e harnesses drive, scripted by prompt and environment variable; not run directly. |
+| `tests/stub_claude.py`, `tests/stub_zcode.py`, `tests/stub_agy.py` | Fake `claude`, `zcode`, and `agy` CLIs used by the zero-spend E2E harnesses. |
 | `examples/` | Two miniature plans for a health endpoint: `mini-plan.md` deploys straight to production with no new tests, `mini-plan2.md` adds a pricing decision only the human can make. |
-| `docs/plans/` | Design docs: the countersign skill, the GLM delegate plan with a dated addendum, and a proposed Gemini reviewer that would take a Google API key. That last one is a plan only - no Gemini or Google API key support is implemented. |
+| `docs/plans/` | Design docs: `countersign-skill.md`, `glm-delegate.md`, `gemini-reviewer.md`, and `conductor-and-role-pipeline.md`. |
 | `docs/zai-support-report-2026-10-19.md` | Support report to z.ai on the headless CLI's `project_token_login_failed` login failure. |
 
 ## Migrating from the terminal launcher (v0.1)
@@ -412,9 +436,10 @@ workspaces under `~/.countersign/ws/` are reused as-is by the plugin.
 
 ## Safety properties
 
+- **Hard no-self-audit rule:** the implementer can never also audit its own implementation (`invalid-role-pairing` refuses up front before touching files or spending quota).
+- **Isolated auditor fixes:** auditor fixes apply in an isolated/snapshotted worktree first; if the implementer disagrees in Phase D (`audit-fix-disputed`), nothing is applied to your checkout or committed.
 - Product/company-direction decisions always stop for the human.
-- Verify-mode commits refuse main/master BEFORE staging anything, and only
-  happen after a clean review; plan mode never commits.
+- Audit/verify auto-commits refuse main/master BEFORE staging anything, and only happen after a clean audit/review; plan review and implement stages never commit.
 - Git push is never automated.
 - The engine commits as the user's git identity with no agent attribution;
   reviewer minor notes ride the commit message for the record.

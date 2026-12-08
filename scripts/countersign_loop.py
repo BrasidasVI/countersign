@@ -112,9 +112,12 @@ EXIT_NO_CONSENSUS = 3
 EXIT_BLOCKED_ON_HUMAN = 4
 EXIT_BLOCKED_ON_BRANCH = 5
 EXIT_VERIFY_NO_CONSENSUS = 6
+EXIT_AWAITING_CONDUCTOR = 7
+EXIT_AUDIT_DISPUTED = 8
 
 DEFAULT_MAX_ITERATIONS = 5
 DEFAULT_VERIFY_ITERATIONS = 3
+DEFAULT_DELIBERATION_ROUNDS = 3
 VERIFY_DIFF_ATTACH_CAP_CHARS = 120_000   # above this, the diff is reviewed per file
 COMMIT_TRAILER = "countersign: verified"
 DEFAULT_TIMEOUT_SECS = 1800
@@ -153,11 +156,13 @@ from zcode_common import (  # noqa: E402
     zcode_usage_entry,
 )
 import agy_client  # noqa: E402  (same directory; the Gemini reviewer adapter)
+import pipeline_roles  # noqa: E402  (role routing, state persistence, deliberative audit)
+import pipeline_stages  # noqa: E402  (stepped review, role-routed impl, deliberative audit)
 
 # Who reviews, and which model family each backend is (the same family
 # implementing and reviewing is not a second opinion).
 REVIEWER_BACKENDS = ("glm", "gemini", "claude")
-MODEL_FAMILY = {"glm": "zai", "gemini": "google", "claude": "anthropic"}
+MODEL_FAMILY = pipeline_roles.MODEL_FAMILY
 # A quota hit on the Gemini side is a five-hour or weekly window: one short
 # retry (a transient limit clears, a spent window does not), never the
 # exponential backoff a per-minute 429 deserves.
@@ -165,7 +170,7 @@ GEMINI_MAX_RETRIES = 1
 
 
 def same_model_family(a: str, b: str) -> bool:
-    return MODEL_FAMILY.get(a, a) == MODEL_FAMILY.get(b, b)
+    return pipeline_roles.same_model_family(a, b)
 
 
 # The usage report is keyed by the CLI that spent the tokens, and that
@@ -908,14 +913,27 @@ class Config:
     fork_transcript: Optional[Path] = None  # invoking chat transcript (measurable)
     fork_explicit: bool = False             # --fork-session-id given: always fork
     heartbeat_secs: int = DEFAULT_HEARTBEAT_SECS
-    implementer: str = "claude"             # "claude" | "glm" (section 5)
-    verify_reviewer: str = "gemini"         # "gemini" | "glm" | "claude"; default: gemini when reviewer is gemini
+    implementer: str = "claude"             # "claude" | "glm" | "gemini"
+    verify_reviewer: str = "gemini"         # auditor backend; hard-enforced != implementer
     checks: list = field(default_factory=list)   # --check "<repo>:<cmd>|<cmd>"
     reviewer: str = "gemini"                # who reviews the plan: "gemini" | "glm" | "claude"
-    agy_cmd: list = field(default_factory=list)  # the Antigravity CLI (gemini reviewer)
+    drafter: str = "claude"                 # host/plan author: "claude" | "gemini" | "glm"
+    agy_cmd: list = field(default_factory=list)  # the Antigravity CLI (gemini backend)
     gemini_model: Optional[str] = None      # None/auto: the strongest model the account lists
     gemini_effort: str = agy_client.DEFAULT_EFFORT
     gemini: Optional[object] = None         # GeminiReviewer, once a run has prepared it
+    stage: str = "review"                   # "review" | "implement" | "audit"
+    step: bool = False                      # single-round review / phased audit check-in
+    continue_review: bool = False           # apply pending revision + run next review round
+    end_review: bool = False                # Conductor ends review early (nitpicking/done)
+    conductor_reason: str = ""
+    conductor_nits: list = field(default_factory=list)
+    audit_phase: Optional[str] = None       # "report" | "deliberate" | "apply-fix" | "verify-fix"
+    max_deliberation_rounds: int = DEFAULT_DELIBERATION_ROUNDS
+    no_commit: bool = False                 # opt out of auto-commit after clean audit
+    record_implement: bool = False          # record an interactive Conductor implementation
+    apply_impl: bool = False                # apply isolated-worktree implementation uncommitted
+    force_apply: bool = False               # override overlap check on --apply-impl
 
 
 def snapshot(path: Path, dest_dir: Path, name: str) -> None:
@@ -938,9 +956,21 @@ def write_atomic(path: Path, text: str) -> None:
 def drafter(prompt: str, cfg: Config, session: Optional[str], mode: str,
             fork: bool = False, timeout: Optional[int] = None) -> AgentResult:
     if cfg.dry_run:
-        log(f"DRY-RUN claude (mode={mode}, resume={'yes' if session else 'no'}, "
+        log(f"DRY-RUN drafter {cfg.drafter} (mode={mode}, resume={'yes' if session else 'no'}, "
             f"fork={'yes' if fork else 'no'}): {prompt[:120].replace(chr(10), ' ')}...")
         return AgentResult(ok=True, text="<dry-run revised plan>", session_id="dry-run")
+    if cfg.drafter == "gemini":
+        if cfg.gemini is None:
+            raise OrchestratorError("the Gemini drafter was not prepared for this run")
+        res = cfg.gemini.call(prompt, session, schema=None)
+        return AgentResult(
+            ok=res.ok, text=getattr(res, "text", ""), session_id=res.session_id,
+            usage=getattr(res, "usage", {}), stderr=res.stderr,
+            rate_limited=res.rate_limited, model=getattr(res, "model", None),
+            tool_denials=getattr(res, "tool_denials", []),
+            retries=min(cfg.max_retries, GEMINI_MAX_RETRIES))
+    if cfg.drafter == "glm":
+        return call_zcode(prompt, cwd=cfg.repo, cfg=cfg, session_id=session, mode=mode)
     return call_claude(prompt, cwd=cfg.repo, cfg=cfg, session_id=session,
                        permission_mode=mode, fork=fork, timeout=timeout)
 
@@ -1012,6 +1042,18 @@ class RunReport:
     warnings: list = field(default_factory=list)
     delegate_run_id: Optional[str] = None   # --implementer glm: the delegate run
     gemini: dict = field(default_factory=dict)   # --reviewer gemini: agy version, model, quota, denials
+    stage: str = "review"
+    drafter: str = "claude"
+    reviewer: str = "gemini"
+    implementer: str = "claude"
+    auditor: str = "gemini"
+    conductor_brief: dict = field(default_factory=dict)
+    audit_phase: str = ""
+    audit_findings_file: str = ""
+    audit_fix_plan_file: str = ""
+    audit_fix_patch: str = ""
+    lessons_learned: list = field(default_factory=list)
+    disagreements: list = field(default_factory=list)
 
 
 def note_reviewer_model(report: RunReport, session_id: Optional[str]) -> None:
@@ -1555,6 +1597,16 @@ def run_loop(cfg: Config, implement: bool, report: RunReport) -> int:
     }
     if not cfg.dry_run:
         (cfg.history_dir / "run-summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        pipeline_roles.save_review_state(cfg.history_dir, {
+            "plan": str(cfg.plan_path),
+            "drafter": cfg.drafter,
+            "reviewer": cfg.reviewer,
+            "round": iterations_used,
+            "drafter_session_id": drafter_session,
+            "reviewer_session_id": reviewer_session,
+            "repos_touched": list(verdict.repos_touched) if verdict else [],
+            "status": outcome,
+        })
 
     if not consensus:
         log(f"NO CONSENSUS after {iterations_used} iteration(s). Unresolved objections:")
@@ -1594,7 +1646,13 @@ def run_loop(cfg: Config, implement: bool, report: RunReport) -> int:
                 report.implement_refused = True
                 report.branch_blocked_repos = [str(t) for t, _ in blocked]
                 return EXIT_BLOCKED_ON_BRANCH
-            if cfg.implementer == "glm":
+            if cfg.implementer == "gemini":
+                rc = pipeline_stages._gemini_implement(
+                    sys.modules[__name__], cfg, report, targets, usage_by_agent)
+                if rc != EXIT_CONSENSUS:
+                    return rc
+                report.outcome = "consensus"
+            elif cfg.implementer == "glm":
                 # Section 5: GLM implements in delegate worktrees; the usage
                 # pre-check and --on-limit return apply inside the runner.
                 log("implement pass: GLM (zcode) is implementing in delegate "
@@ -1604,9 +1662,20 @@ def run_loop(cfg: Config, implement: bool, report: RunReport) -> int:
                 how = delegate_implement(cfg, report, targets)
                 if how != "ok":
                     return EXIT_ERROR
+                drun = load_delegate_run(cfg.history_dir) or {}
+                pipeline_roles.save_impl_state(cfg.history_dir, {
+                    "implementer": "glm", "drafter": cfg.drafter,
+                    "plan_reviewer": cfg.reviewer,
+                    "model_served": drun.get("model_served"),
+                    "session_id": drun.get("run_id"),
+                    "delegate_run_id": drun.get("run_id"),
+                    "mode": "worktree", "repos": drun.get("repos") or [],
+                    "plan_sha256": report.plan_sha256, "outcome": "done",
+                })
                 log("delegate implement finished; review happens in the "
                     "verify stage (--verify --implementer glm)")
             else:
+                last_impl_sid = None
                 for target_repo in targets:
                     branch = _git_branch(target_repo)
                     if branch is None:
@@ -1622,8 +1691,17 @@ def run_loop(cfg: Config, implement: bool, report: RunReport) -> int:
                     if not impl.ok:
                         record_failure(impl, f"implement pass failed for {target_repo}", cfg, report)
                         return EXIT_ERROR
+                    last_impl_sid = impl.session_id or last_impl_sid
                     log(f"implement pass finished for {target_repo} "
                         f"({len(impl.text)} chars of commentary); review with git diff and commit yourself")
+                pipeline_roles.save_impl_state(cfg.history_dir, {
+                    "implementer": "claude", "drafter": cfg.drafter,
+                    "plan_reviewer": cfg.reviewer,
+                    "session_id": last_impl_sid, "mode": "working-tree",
+                    "repos": [{"repo": str(Path(t).resolve()), "branch": _git_branch(t),
+                               "worktree": None, "base": None} for t in targets],
+                    "plan_sha256": report.plan_sha256, "outcome": "done",
+                })
                 log("git steps are intentionally NOT automated; per repo:")
                 log('  git add -A && git commit -m "implement plan (dual-agent consensus)"')
     return EXIT_CONSENSUS
@@ -2948,10 +3026,12 @@ class GeminiReviewer:
                 log(f"note: could not write usage.jsonl: {e}")
 
     def review(self, prompt: str, session: Optional[str],
-               attach: Optional[Path] = None) -> AgentResult:
-        """A verdict round: the adapter's result as the loop's AgentResult.
-        `attach` is already a file in the workspace and named in the prompt."""
-        res = self.call(prompt, session)
+               attach: Optional[Path] = None,
+               schema: Optional[Path] = None) -> AgentResult:
+        """A verdict (or structured read-only) round: the adapter's result as
+        the loop's AgentResult. `attach` is already a file in the workspace
+        and named in the prompt."""
+        res = self.call(prompt, session, schema=schema)
         out = AgentResult(
             ok=res.ok, text=getattr(res, "text", ""), session_id=res.session_id,
             usage=getattr(res, "usage", {}), stderr=res.stderr,
@@ -2968,18 +3048,20 @@ class GeminiReviewer:
         for w in self.warnings + self.notes:
             if w not in report.warnings:
                 report.warnings.append(w)
+        terminal = ("consensus", "conductor-ended", "verify-clean",
+                    "audit-clean", "audit-verified", "implement-done")
         # A workspace is only worth keeping for a conversation that can be
         # resumed, and none can be without an id the run received.
-        resumable = bool(self.conversations) and outcome not in ("consensus", "verify-clean")
+        resumable = bool(self.conversations) and outcome not in terminal
         if self.owned and self.ws.root.exists():
             if not resumable:
-                if outcome not in ("consensus", "verify-clean"):
+                if outcome not in terminal:
                     log("gemini review workspace removed (no reviewer conversation can "
                         "resume from it)")
                 left = self.ws.remove()
                 if left:
                     log("note: " + "; ".join(left))
-                elif outcome in ("consensus", "verify-clean"):
+                elif outcome in terminal:
                     log("gemini review workspace removed (no conversation resumes from it)")
             else:
                 log(f"gemini review workspace kept at {self.ws.root} (a re-run resumes "
@@ -3352,31 +3434,73 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "fresh (an independent review each round, re-deriving "
                         "all context every time). The drafter chains "
                         "automatically whenever a conversation is forked.")
+    p.add_argument("--stage", choices=["review", "implement", "audit"], default=None,
+                   help="explicit opt-in stage: review (plan review), implement "
+                        "(code implementation only), or audit (deliberative 4-phase "
+                        "audit: report -> deliberate -> auditor fixes -> implementer "
+                        "checks & learns -> auto-commit)")
+    p.add_argument("--step", action="store_true",
+                   help="stepped mode: run ONE review round (or pause after audit "
+                        "Phase A) and return EXIT_AWAITING_CONDUCTOR (7) with "
+                        "conductor_brief so the invoking Conductor can evaluate "
+                        "progress vs. nitpicking")
+    p.add_argument("--auto-loop", action="store_true",
+                   help="run multi-round review without per-round Conductor check-in")
+    p.add_argument("--continue-review", action="store_true",
+                   help="with --step: apply the pending review round's revision via "
+                        "the drafter and immediately run the next review round")
+    p.add_argument("--end-review", action="store_true",
+                   help="Conductor ends review early (e.g. feedback digressed to nits): "
+                        "records rationale & nit bullets, cleans up workspaces, exits 0")
+    p.add_argument("--conductor-reason", default="",
+                   help="with --end-review: brief rationale forwarded to the user")
+    p.add_argument("--conductor-nit", action="append", default=[],
+                   help="with --end-review: short nit category bullet (repeatable)")
+    p.add_argument("--drafter", default=None,
+                   help="host/plan author backend (default: claude; accepts model or "
+                        "company aliases like gemini/google/antigravity, glm/z.ai). "
+                        "Default also settable as countersign.drafter")
     p.add_argument("--implement", action="store_true",
-                   help="after consensus, let claude implement the plan (acceptEdits). "
-                        "Git push is never automated.")
+                   help="after consensus, run the implement pass. Git push is never automated.")
     p.add_argument("--implement-repo", metavar="DIR", action="append",
                    help="repository the implement pass edits when the loop workspace "
                         "spans multiple repos; REPEAT the flag for tasks spanning "
                         "several repos - each gets its own branch-guarded pass "
                         "scoped to its part of the plan")
-    p.add_argument("--implementer", choices=["claude", "glm"], default=None,
-                   help="who implements after consensus (valid with --implement "
-                        "and --verify): claude (default, today's behavior) or glm "
-                        "(delegate.py runs GLM in isolated worktrees; z.ai tokens "
-                        "are spent, the caller's tree stays untouched until the "
-                        "verify commit gate). Default also settable as "
-                        "countersign.implementer in ~/.countersign/config.json")
-    p.add_argument("--verify-reviewer", choices=["glm", "claude", "gemini"], default=None,
-                   help="who reviews the diff in --verify: gemini when the plan "
-                        "reviewer is gemini (default), else the model that did "
-                        "NOT implement (glm when claude implemented; claude when "
-                        "glm implemented)")
-    p.add_argument("--reviewer", choices=list(REVIEWER_BACKENDS), default=None,
-                   help="who reviews the plan: gemini (default - Gemini through the "
-                        "headless Antigravity CLI, in a read-only checkout; Antigravity "
-                        "quota), glm (ZCode CLI path) or claude. Default also settable "
-                        "as countersign.reviewer in ~/.countersign/config.json")
+    p.add_argument("--implementer", default=None,
+                   help="who implements: defaults to the drafter (claude). Accepts "
+                        "models (claude, gemini, glm), companies/tools (anthropic, "
+                        "google, antigravity, agy, z.ai, zcode), or roles (drafter, "
+                        "reviewer). Default also settable as countersign.implementer")
+    p.add_argument("--record-implement", action="store_true",
+                   help="zero-spend helper: record an interactive Conductor "
+                        "implementation in impl-state.json so a later audit knows "
+                        "who implemented")
+    p.add_argument("--apply-impl", action="store_true",
+                   help="apply an isolated-worktree implementation (gemini/glm) "
+                        "uncommitted into the caller's checkout")
+    p.add_argument("--force", action="store_true",
+                   help="with --apply-impl: override uncommitted file overlap check")
+    p.add_argument("--auditor", "--verify-reviewer", dest="verify_reviewer", default=None,
+                   help="who audits the implementation: defaults to the non-implementer "
+                        "(reviewer when drafter implemented; drafter when reviewer "
+                        "implemented). Accepts model, company/tool, or role aliases. "
+                        "Hard rule: implementer can NEVER also be the auditor")
+    p.add_argument("--audit-phase", choices=["report", "deliberate", "apply-fix", "verify-fix"],
+                   default=None,
+                   help="with --stage audit: run or stop after a specific audit phase "
+                        "(default: non-blocking progression A->B->C->D)")
+    p.add_argument("--max-deliberation-rounds", type=int, default=DEFAULT_DELIBERATION_ROUNDS,
+                   help=f"max auditor<->implementer deliberation rounds in audit Phase B "
+                        f"(default {DEFAULT_DELIBERATION_ROUNDS})")
+    p.add_argument("--no-commit", action="store_true",
+                   help="with --stage audit: leave verified changes uncommitted instead "
+                        "of auto-committing on the feature branch")
+    p.add_argument("--reviewer", default=None,
+                   help="who reviews the plan: gemini (default when drafter is claude), "
+                        "claude (default when drafter is gemini), or glm. Accepts model "
+                        "or company/tool aliases. Default also settable as "
+                        "countersign.reviewer in ~/.countersign/config.json")
     p.add_argument("--agy-cli", help="explicit path to the Antigravity CLI (agy)")
     p.add_argument("--gemini-model", metavar="MODEL", default=None,
                    help="model the gemini reviewer runs, as agy names it: a base name "
@@ -3541,23 +3665,52 @@ def main(argv: Optional[list[str]] = None) -> int:
                 raise
             log(f"preflight note: {e} — continuing so the zcode side can still be checked")
             claude_cmd = ["claude"]
-        # Section 5: implementer / verify-reviewer resolution. Flag wins over
-        # countersign.implementer in ~/.countersign/config.json; the verify
-        # reviewer defaults to the model that did NOT implement - or to
-        # gemini, when gemini is who reviews the plan.
+        # Role resolution: Drafter, Reviewer, Implementer, Auditor.
+        # Accepts model names, company/tool names, or role names ('drafter', 'reviewer').
         cs_section = load_countersign_config().get("countersign") or {}
-        implementer = args.implementer or cs_section.get("implementer") or "claude"
-        if implementer not in ("claude", "glm"):
+        rev_state = pipeline_roles.load_review_state(history_dir) or {}
+        impl_state = pipeline_roles.load_impl_state(history_dir) or {}
+
+        drafter_setting = args.drafter or cs_section.get("drafter") or "claude"
+        drafter_backend = pipeline_roles.resolve_backend_target(
+            drafter_setting, drafter="claude", allow_roles=False)
+
+        reviewer_setting = (args.reviewer or cs_section.get("reviewer")
+                            or pipeline_roles.default_reviewer_for(drafter_backend))
+        try:
+            reviewer = pipeline_roles.resolve_backend_target(
+                reviewer_setting, drafter=drafter_backend, allow_roles=False)
+        except OrchestratorError:
             raise OrchestratorError(
-                f"countersign.implementer must be 'claude' or 'glm', not "
-                f"{implementer!r}")
-        # Who reviews the plan: the flag, then countersign.reviewer, then gemini.
-        reviewer_setting = args.reviewer or cs_section.get("reviewer") or "gemini"
-        reviewer = str(reviewer_setting).lower()
-        if reviewer not in REVIEWER_BACKENDS:
-            raise OrchestratorError(
-                f"countersign.reviewer must be one of {', '.join(REVIEWER_BACKENDS)}, "
+                f"countersign.reviewer must be one of {', '.join(REVIEWER_BACKENDS)} "
+                f"(or a company alias like google/antigravity/anthropic/z.ai), "
                 f"not {reviewer_setting!r}")
+
+        # Effective stage: explicit --stage wins; else --record-implement/--apply-impl
+        # imply implement; legacy --verify runs legacy run_verify; default is review.
+        if args.stage:
+            stage = args.stage
+        elif args.record_implement or args.apply_impl:
+            stage = "implement"
+        elif args.verify:
+            stage = "verify"
+        else:
+            stage = "review"
+
+        # Plan reviewer recorded in review-state.json takes precedence for 'reviewer' role
+        recorded_plan_reviewer = rev_state.get("reviewer") or reviewer
+
+        # Implementer resolution:
+        #   - In audit/verify without explicit --implementer, prefer recorded impl-state.json
+        #   - Otherwise: explicit flag -> config -> drafter (default)
+        if stage in ("audit", "verify") and not args.implementer and impl_state.get("implementer"):
+            impl_setting = impl_state["implementer"]
+        else:
+            impl_setting = args.implementer or cs_section.get("implementer")
+        implementer = pipeline_roles.resolve_backend_target(
+            impl_setting, drafter=drafter_backend, reviewer=recorded_plan_reviewer,
+            default_role="drafter", allow_roles=True)
+
         gemini_model = (args.gemini_model if args.gemini_model is not None
                         else cs_section.get("gemini_model"))
         gemini_model = str(gemini_model).strip() if gemini_model else agy_client.AUTO_MODEL
@@ -3567,21 +3720,55 @@ def main(argv: Optional[list[str]] = None) -> int:
             raise OrchestratorError(
                 f"countersign.gemini_effort must be one of "
                 f"{', '.join(agy_client.EFFORTS)}, not {gemini_effort!r}")
-        verify_reviewer = args.verify_reviewer or (
-            "gemini" if reviewer == "gemini"
-            else "claude" if implementer == "glm" else "glm")
-        if not (args.implement or args.verify or args.preflight) and (
+
+        # Auditor / verify_reviewer resolution. Hard no-self-audit is checked
+        # inside the report try-block below so invalid pairings emit a JSON
+        # report with outcome="invalid-role-pairing".
+        auditor_pairing_error: Optional[str] = None
+        if args.verify_reviewer:
+            try:
+                verify_reviewer = pipeline_roles.resolve_auditor(
+                    args.verify_reviewer, implementer=implementer,
+                    drafter=drafter_backend, plan_reviewer=recorded_plan_reviewer)
+            except OrchestratorError as e:
+                verify_reviewer = pipeline_roles.resolve_backend_target(
+                    args.verify_reviewer, drafter=drafter_backend,
+                    reviewer=recorded_plan_reviewer, allow_roles=True)
+                auditor_pairing_error = str(e)
+        else:
+            verify_reviewer = pipeline_roles.resolve_auditor(
+                None, implementer=implementer,
+                drafter=drafter_backend, plan_reviewer=recorded_plan_reviewer)
+
+        if stage == "review" and not (args.implement or args.preflight) and (
                 args.implementer or args.verify_reviewer or args.check):
-            log("note: --implementer/--verify-reviewer/--check only take "
-                "effect with --implement or --verify - ignoring them")
-        # Which reviewer CLIs a stage of this run actually uses. A backend no
-        # stage uses is neither located nor probed: --reviewer gemini must
-        # work on a machine without the ZCode CLI, and vice versa.
-        stages = bool(args.implement or args.verify or args.preflight)
-        uses_gemini = reviewer == "gemini" or (verify_reviewer == "gemini" and stages)
-        uses_zcode = (reviewer == "glm"
-                      or (verify_reviewer == "glm" and stages)
-                      or (implementer == "glm" and (args.implement or args.verify)))
+            log("note: --implementer/--auditor/--check only take "
+                "effect with --stage implement|audit, --implement or --verify - ignoring them")
+
+        # Which reviewer CLIs this run actually needs up front.
+        no_agent_op = bool(args.end_review or args.record_implement or args.apply_impl)
+        audit_or_verify = stage in ("audit", "verify")
+        impl_stage = stage == "implement" or bool(args.implement)
+        needs_gemini_readonly = (
+            not no_agent_op and (
+                (stage == "review" and (reviewer == "gemini" or drafter_backend == "gemini"))
+                or (audit_or_verify and verify_reviewer == "gemini")
+                or (args.preflight and (reviewer == "gemini" or verify_reviewer == "gemini"))
+            )
+        )
+        uses_gemini_cli = (
+            needs_gemini_readonly
+            or (impl_stage and not no_agent_op and implementer == "gemini")
+            or (stage == "audit" and implementer == "gemini")
+        )
+        uses_zcode = (
+            not no_agent_op and (
+                (stage == "review" and (reviewer == "glm" or drafter_backend == "glm"))
+                or (audit_or_verify and (verify_reviewer == "glm" or implementer == "glm"))
+                or (impl_stage and implementer == "glm")
+                or (args.preflight and (reviewer == "glm" or verify_reviewer == "glm"))
+            )
+        )
         cfg = Config(
             zcode_cmd=(resolve_zcode_cmd(args.zcode_cli, args.dry_run) if uses_zcode
                        else []),
@@ -3612,28 +3799,36 @@ def main(argv: Optional[list[str]] = None) -> int:
             verify_reviewer=verify_reviewer,
             checks=list(args.check or []),
             reviewer=reviewer,
+            drafter=drafter_backend,
             agy_cmd=(agy_client.resolve_agy_cmd(args.agy_cli, args.dry_run)
-                     if uses_gemini else []),
+                     if uses_gemini_cli else []),
             gemini_model=(None if gemini_model == agy_client.AUTO_MODEL else gemini_model),
             gemini_effort=gemini_effort,
+            stage=stage,
+            step=bool(args.step and not args.auto_loop),
+            continue_review=bool(args.continue_review),
+            end_review=bool(args.end_review),
+            conductor_reason=args.conductor_reason or "",
+            conductor_nits=list(args.conductor_nit or []),
+            audit_phase=args.audit_phase,
+            max_deliberation_rounds=max(1, args.max_deliberation_rounds),
+            no_commit=bool(args.no_commit),
+            record_implement=bool(args.record_implement),
+            apply_impl=bool(args.apply_impl),
+            force_apply=bool(args.force),
         )
-        log(f"drafter : {' '.join(cfg.claude_cmd)}")
+        log(f"drafter : {cfg.drafter} ({' '.join(cfg.claude_cmd if cfg.drafter == 'claude' else (cfg.agy_cmd if cfg.drafter == 'gemini' else cfg.zcode_cmd))})")
         if cfg.reviewer == "gemini":
             log(f"reviewer: gemini (agy: {' '.join(cfg.agy_cmd)})")
         elif cfg.reviewer == "claude":
             log(f"reviewer: claude ({' '.join(cfg.claude_cmd)})")
         else:
             log(f"reviewer: {' '.join(cfg.zcode_cmd)}")
-        if args.implement or args.verify:
-            log(f"implementer={cfg.implementer} verify-reviewer={cfg.verify_reviewer}"
-                + ("  [WARNING: same model family implements and reviews - the "
-                   "point is a second opinion]"
-                   if same_model_family(cfg.implementer, cfg.verify_reviewer)
-                   else ""))
-        if same_model_family("claude", cfg.reviewer):
-            log("WARNING: the drafter and the plan reviewer are both claude - the "
+        log(f"stage={stage} implementer={cfg.implementer} auditor={cfg.verify_reviewer}")
+        if stage == "review" and same_model_family(cfg.drafter, cfg.reviewer):
+            log(f"WARNING: the drafter and the plan reviewer are both {cfg.drafter} - the "
                 "point of the loop is a second opinion")
-        if reviewer == "glm" or (verify_reviewer == "glm" and stages):
+        if uses_zcode:
             pin = zcode_configured_model()
             log(f"reviewer model pin (from ~/.zcode/cli/config.json): {pin}" if pin else
                 "reviewer model pin: unset (CLI default; actual model logged "
@@ -3649,9 +3844,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         set_heartbeat_secs(cfg.heartbeat_secs)
         report = RunReport(
             plan=str(cfg.plan_path), history_dir=str(cfg.history_dir),
-            strategy=cfg.strategy)   # forked_from_session set only when the
-                                     # fork policy actually forks
+            strategy=cfg.strategy, stage=stage, drafter=cfg.drafter,
+            reviewer=cfg.reviewer, implementer=cfg.implementer,
+            auditor=cfg.verify_reviewer)
         try:
+            # Enforce hard no-self-audit BEFORE creating workspaces or spending quota.
+            if audit_or_verify and auditor_pairing_error:
+                report.outcome = "invalid-role-pairing"
+                report.error = auditor_pairing_error
+                log(f"ERROR {auditor_pairing_error}")
+                return EXIT_ERROR
             # Content fingerprint + git context: prove the engine is reviewing
             # the exact document the invoking session read. (Inside the try so
             # the exit-time report line still prints on a mismatch refusal.)
@@ -3680,7 +3882,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     plan_path, repos_resolved or []):
                     report.warnings.append(w)
                     log(f"WARNING: {w}")
-            if uses_gemini and not args.dry_run and not args.preflight:
+            if needs_gemini_readonly and not args.dry_run and not args.preflight:
                 # The Gemini reviewer's read-only checkout and its zero-quota
                 # gates, before anything is spent or locked.
                 try:
@@ -3705,8 +3907,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                 log(f"ERROR {report.error}")
                 return EXIT_ERROR
             try:
-                return (run_verify(cfg, report) if args.verify
-                        else run_loop(cfg, args.implement, report))
+                if stage == "audit":
+                    return pipeline_stages.run_audit_stage(sys.modules[__name__], cfg, report)
+                if stage == "implement":
+                    return pipeline_stages.run_implement_stage(sys.modules[__name__], cfg, report)
+                if stage == "verify":
+                    return run_verify(cfg, report)
+                if cfg.step or cfg.continue_review or cfg.end_review:
+                    return pipeline_stages.run_review_step(sys.modules[__name__], cfg, report)
+                return run_loop(cfg, args.implement, report)
             finally:
                 if plan_lock != "dry-run":
                     Path(plan_lock).unlink(missing_ok=True)

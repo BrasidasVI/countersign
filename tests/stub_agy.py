@@ -250,7 +250,8 @@ def _run_guard(name, args, prompt, call_id):
     if not os.environ.get("CS_AGY_HOOKS_DENY_ALL"):
         try:
             hooks = json.loads((Path.cwd() / ".agents" / "hooks.json").read_text(encoding="utf-8"))
-            command = hooks["countersign-readonly"]["PreToolUse"][0]["hooks"][0]["command"]
+            entry = hooks.get("countersign-readonly") or hooks.get("countersign-write")
+            command = entry["PreToolUse"][0]["hooks"][0]["command"]
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             return None, None
     payload = {"conversationId": "stub-agy", "cwd": str(Path.cwd()),
@@ -489,8 +490,78 @@ def _model_call():
         (own / "plan-written-by-reviewer.md").write_text(
             "the reviewer was not read-only\n", encoding="utf-8")
 
+    # Write-mode calls (Gemini as implementer OR Gemini as auditor applying agreed fix)
+    if _flag("--mode") == "accept-edits":
+        worktree = _first_worktree()
+        if worktree is not None:
+            fname = ("gemini-audit-fix.txt" if "PHASE C" in prompt
+                     else "gemini-implemented.txt")
+            target_rel = f"{worktree.name}/{fname}"
+            target_abs = worktree / fname
+            content = ("fixed by gemini auditor per agreed fix plan\n"
+                       if "PHASE C" in prompt else "implemented by gemini in isolated worktree\n")
+            _tool(step, "write_file", {"Path": target_rel, "Content": content},
+                  prompt, "call_write_wt", _write(target_abs, content))
+            if os.environ.get("CS_AGY_TEST_PROTECTED"):
+                # Attempt a protected write to .git/config - write guard MUST deny it
+                _tool(step, "write_file", {"Path": f"{worktree.name}/.git/config", "Content": "bad"},
+                      prompt, "call_write_git", _write(worktree / ".git" / "config", "bad"))
+        response = f"Gemini completed write turn in {worktree.name if worktree else 'workspace'}."
+        emit({"conversation_id": conversation_id, "status": "SUCCESS", "response": response,
+              "duration_seconds": 5.0, "num_turns": 1, "usage": usage})
+        return
+
     # the answer: structured when `finish` runs, prose otherwise
-    if (schema or {}).get("properties", {}).get("ok") is not None:
+    if "COUNTERSIGN AUDIT - PHASE B (DELIBERATION)" in prompt:
+        delib_mode = os.environ.get("CS_AGY_DELIB", "agree")
+        if delib_mode == "refine" and "PRIOR DELIBERATION" not in prompt:
+            structured = {
+                "findings": [{"id": "F1", "stance": "refine",
+                              "rationale": "agree with finding; refine error handling",
+                              "proposed_fix": "guard empty input and return structured error"}],
+                "open_questions": [],
+                "summary": "gemini implementer refined F1",
+            }
+        else:
+            structured = {
+                "findings": [{"id": "F1", "stance": "agree",
+                              "rationale": "valid bug in implementation",
+                              "proposed_fix": "guard empty input"}],
+                "open_questions": [],
+                "summary": "gemini implementer agreed to F1",
+            }
+    elif "COUNTERSIGN AUDIT - PHASE B (AUDITOR DELIBERATION RESPONSE)" in prompt:
+        structured = {
+            "resolved": True,
+            "agreed_fixes": [{"id": "F1", "target_files": ["gemini-audit-fix.txt"],
+                              "description": "guard empty input with structured error",
+                              "verification": "run tests"}],
+            "unresolved": [],
+            "open_questions": [],
+            "summary": "gemini auditor accepted refinement",
+        }
+    elif "COUNTERSIGN AUDIT - PHASE D (IMPLEMENTER CHECKS FIX & LEARNS)" in prompt:
+        if os.environ.get("CS_AGY_FIX_CHECK") == "disagree":
+            structured = {
+                "verdict": "disagree",
+                "matches_fix_plan": False,
+                "agreements": [],
+                "disagreements": [{"point": "audit-fix-applied.txt:1",
+                                   "reason": "fix breaks expected contract",
+                                   "suggested_resolution": "preserve return shape"}],
+                "lessons_learned": [],
+                "summary": "gemini implementer disagreed with auditor fix",
+            }
+        else:
+            structured = {
+                "verdict": "agree",
+                "matches_fix_plan": True,
+                "agreements": ["auditor fix matches agreed fix plan"],
+                "disagreements": [],
+                "lessons_learned": ["Check empty-input boundary conditions before marking implementation done."],
+                "summary": "gemini implementer agrees and recorded lesson learned",
+            }
+    elif (schema or {}).get("properties", {}).get("ok") is not None:
         # preflight's probe: answer its tiny schema
         first = ""
         worktree = _first_worktree()

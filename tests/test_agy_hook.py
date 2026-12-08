@@ -226,6 +226,41 @@ def main() -> None:
         check("the outside reason says what the workspace rule is",
               "read-only" not in out["reason"] and "review workspace" in out["reason"], out["reason"])
 
+        print("scenario 8: --mode write (isolated worktree edit guard)")
+        def call_write(data, cwd, log=None):
+            cmd = [sys.executable, str(GUARD), "--mode", "write"] + ([str(log)] if log else [])
+            raw_in = json.dumps(data).encode("utf-8")
+            proc = subprocess.run(cmd, input=raw_in, capture_output=True, cwd=str(cwd), timeout=20)
+            return proc.returncode, json.loads(proc.stdout.decode("utf-8"))
+
+        for tool in ("write_file", "write_to_file", "edit_file", "replace_file_content",
+                     "multi_replace_file_content", "delete_file", "read_file", "finish"):
+            rc, out = call_write(payload(tool, {"Path": "repo/src/app.py"}), ws)
+            check(f"write mode allows {tool} inside worktree",
+                  rc == 0 and out["decision"] == "allow", str(out))
+        for tool in ("run_command", "browser_navigate", "invoke_subagent", "call_mcp_tool"):
+            rc, out = call_write(payload(tool, {"CommandLine": "rm -rf /"}), ws)
+            check(f"write mode still denies {tool}",
+                  rc == 0 and out["decision"] == "deny", str(out))
+        for bad_path, label in (
+            ("repo/.git/config", ".git/config inside worktree"),
+            (".agents/hooks.json", "guard hooks.json"),
+            (".gemini/settings.json", ".gemini metadata"),
+            ("countersign/plan.md", "countersign placed doc"),
+            ("repo/.env", ".env secret file"),
+            ("repo/.env.local", ".env.local secret file"),
+            ("repo/certs/server.pem", ".pem key file"),
+            ("../owner/secret.txt", "parent directory escape"),
+            ("/etc/passwd", "absolute outside path"),
+            ("repo/link-to-owner.md", "symlink pointing outside worktree"),
+        ):
+            rc, out = call_write(payload("write_file", {"Path": bad_path, "Content": "x"}), ws)
+            check(f"write mode blocks {label}", rc == 0 and out["decision"] == "deny",
+                  f"{bad_path} -> {out}")
+        # Read-only tools can still read placed countersign docs in write mode
+        rc, out = call_write(payload("read_file", {"Path": "countersign/plan.md"}), ws)
+        check("write mode allows reading countersign/plan.md", rc == 0 and out["decision"] == "allow", str(out))
+
     print(failures and f"\n{len(failures)} FAILURE(S): {failures}" or "\nALL SCENARIOS PASS")
     sys.exit(1 if failures else 0)
 

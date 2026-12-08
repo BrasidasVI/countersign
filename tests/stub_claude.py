@@ -71,7 +71,80 @@ def verdict_reply(verdict):
     }))
 
 
-if "VERIFY FIX" in prompt:
+if "COUNTERSIGN AUDIT - PHASE B (DELIBERATION)" in prompt:
+    delib_mode = os.environ.get("CS_STUB_DELIB", "agree")
+    if delib_mode == "refine" and "PRIOR DELIBERATION" not in prompt:
+        verdict_reply({
+            "findings": [{"id": "F1", "stance": "refine",
+                          "rationale": "agree empty input needs a guard, prefer returning 400",
+                          "proposed_fix": "guard empty input and return 400 with unit test"}],
+            "open_questions": [],
+            "summary": "refined F1 fix approach",
+        })
+    elif delib_mode == "deadlock":
+        verdict_reply({
+            "findings": [{"id": "F1", "stance": "dispute",
+                          "rationale": "disagree with audit finding F1",
+                          "proposed_fix": ""}],
+            "open_questions": [],
+            "summary": "disputing F1",
+        })
+    else:
+        verdict_reply({
+            "findings": [{"id": "F1", "stance": "agree",
+                          "rationale": "valid bug in handler",
+                          "proposed_fix": "guard empty input in handler"}],
+            "open_questions": [],
+            "summary": "agreed to all audit findings",
+        })
+    sys.exit(0)
+elif "COUNTERSIGN AUDIT - PHASE B (AUDITOR DELIBERATION RESPONSE)" in prompt:
+    if os.environ.get("CS_STUB_DELIB") == "deadlock":
+        verdict_reply({
+            "resolved": False,
+            "agreed_fixes": [],
+            "unresolved": [{"id": "F1", "point": "still blocking", "rationale": "must guard empty input"}],
+            "open_questions": [],
+            "summary": "unresolved dispute on F1",
+        })
+    else:
+        verdict_reply({
+            "resolved": True,
+            "agreed_fixes": [{"id": "F1", "target_files": ["README.md"],
+                              "description": "guard empty input and return 400 with unit test",
+                              "verification": "run tests"}],
+            "unresolved": [],
+            "open_questions": [],
+            "summary": "consensus reached incorporating implementer refinement",
+        })
+    sys.exit(0)
+elif "COUNTERSIGN AUDIT - PHASE C (AUDITOR APPLIES AGREED FIX)" in prompt:
+    target = Path.cwd() / "audit-fix-applied.txt"
+    target.write_text("fixed by claude auditor per agreed fix plan\n", encoding="utf-8")
+    result = "Claude auditor applied F1 in audit-fix-applied.txt"
+elif "COUNTERSIGN AUDIT - PHASE D (IMPLEMENTER CHECKS FIX & LEARNS)" in prompt:
+    if os.environ.get("CS_STUB_FIX_CHECK") == "disagree":
+        verdict_reply({
+            "verdict": "disagree",
+            "matches_fix_plan": False,
+            "agreements": [],
+            "disagreements": [{"point": "audit-fix-applied.txt:1",
+                               "reason": "changes error code expected by callers",
+                               "suggested_resolution": "keep 422 status code"}],
+            "lessons_learned": [],
+            "summary": "disagree with auditor fix",
+        })
+    else:
+        verdict_reply({
+            "verdict": "agree",
+            "matches_fix_plan": True,
+            "agreements": ["F1 guard matches the agreed fix plan"],
+            "disagreements": [],
+            "lessons_learned": ["Always validate empty input before dispatch and cover it with a regression test."],
+            "summary": "implementer agrees with auditor fix and recorded lesson",
+        })
+    sys.exit(0)
+elif "VERIFY FIX" in prompt:
     # verify-stage fixer: touch a file in cwd (proves it ran against the
     # workspace) and reply with the fix summary the next review round must see
     marker = Path.cwd() / "verify-fix-applied.txt"
