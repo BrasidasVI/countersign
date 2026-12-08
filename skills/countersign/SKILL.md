@@ -1,128 +1,118 @@
 ---
 name: countersign
-description: Consensus-gated implementation and plan review. Use when the user asks to implement a change or fix discussed in this chat via countersign (runs intent-doc consensus, implements on a feature branch, headlessly verifies the diff, commits), or asks for a countersign review of a standalone plan document (plan-consensus mode - GLM reviews, headless Claude revises, no code touched). The mode is chosen by the artifact, not by phrasing - see Route first.
+description: Conductor-supervised opt-in plan review, role-routed implementation (Claude, Gemini via Antigravity CLI, or GLM), and deliberative audit. Use ONLY for the stage(s) the user explicitly requests: review a plan (/countersign or review request), implement a plan (defaults to Drafter unless a model, company, or role like 'reviewer' is named), or audit an implementation (Auditor is always the opposite side from the Implementer, never self-audit; reports findings, deliberates to consensus, auditor fixes, implementer checks & learns, auto-commits on clean audit).
 ---
 
-# countersign - consensus-gated implement + verify + commit
+# countersign - Conductor-supervised opt-in stages
 
-## Route first
+You (the interactive Claude Code session) are the **CONDUCTOR** (and default
+**Drafter**). Three stages exist and **every stage is strictly opt-in** — never
+chain silently from one stage into the next unless the user requested it:
 
-Two modes, chosen by the ARTIFACT the user points at, never by magic words:
-
-- **Work to do in code** ("implement", "fix", "add" a discussed change) ->
-  the full pipeline below (Stages 1-4).
-- **A document to judge** ("review this plan", "stress-test this design")
-  -> plan-consensus mode: follow
-  `${CLAUDE_PLUGIN_ROOT}/commands/countersign.md` directly - the same
-  consensus loop runs on that document, no code is touched, nothing is
-  committed.
-- **Ambiguous** ("run countersign on this"): uncommitted changes in a
-  linked repo -> verify mode; a named plan document -> plan mode; neither
-  -> ask the human ONE question rather than guessing.
-
-You (the interactive session) are the DRAFTER OF RECORD: you hold this
-conversation's context. The engine does the looping; you mediate between
-it and the human. Nothing is ever pushed; commits happen only through the
-engine's verify gate.
+| Stage | Trigger | Default backend |
+|---|---|---|
+| **1. Review** | Only when user explicitly asks for a review or runs `/countersign` | Reviewer = `gemini` (via `agy -p`), Drafter = `claude` |
+| **2. Implement** | Only when user explicitly asks to implement | Defaults to **Drafter** (`claude`); if user names a model (`gemini`, `glm`, `claude`), company/tool (`google`, `antigravity`, `agy`, `z.ai`, `zcode`, `anthropic`), or role (`reviewer`), routes there |
+| **3. Audit** | Only when user explicitly asks for an audit | Determined by **who implemented** — **hard rule: Implementer ≠ Auditor** (`claude` impl → reviewer audits; `gemini`/`glm` impl → `claude` audits) |
 
 The engine script lives at `${CLAUDE_PLUGIN_ROOT}/scripts/countersign_loop.py`
 (if unset, resolve relative to this file: `../../scripts/countersign_loop.py`).
-Run it with `python3` (or `python`).
+Run long-running engine calls as **BACKGROUND tasks** (stderr = heartbeat,
+stdout last line = one JSON report).
 
-## Stage 1 - intent doc
+---
 
-Write `<cwd>/.countersign/intent-<slug>.md` (create the dir; slug = a few
-words from the task). Under ~50 lines, derived from THIS conversation - not
-a formal plan transcription. Sections:
+## Stage 1 — Review (opt-in; Conductor checks in every round)
 
-- INTENT: the problem and why now
-- CONSTRAINTS: technical constraints, existing decisions, things that must
-  not change
-- DECIDED: product decisions already settled in-chat (final)
-- APPROACH: how it will be implemented (files, mechanisms)
-- OUT OF SCOPE: what this effort does not touch
+Follow `${CLAUDE_PLUGIN_ROOT}/commands/countersign.md`:
+- Run stepped review (`--stage review --step`).
+- After **every** review round (`outcome == "awaiting-conductor"`, exit 7):
+  - Inspect `conductor_brief` (objections, strengths, summary, `delta_vs_prior`).
+  - **If productive** (real design/contract/security/edge-case catches): explain
+    to the user why you are continuing — forwarding the valuable findings caught
+    — and run `--stage review --step --continue-review`.
+  - **If digressed to nitpicking / diminishing returns**: run
+    `--stage review --end-review --conductor-reason "..." --conductor-nit "..."`,
+    explain briefly to the user why you ended early with a **very short bullet
+    list** of the nit types, and stop (or move to Stage 2 only if the user also
+    requested implementation).
 
-If the discussion left the approach genuinely undecided, ask the human
-FIRST; never invent one silently.
+---
 
-## Stage 2 - consensus on the intent doc
+## Stage 2 — Implement (opt-in; default = Drafter)
 
-Run the engine as a BACKGROUND task (the loop runs minutes; stderr carries
-a heartbeat, stdout ends with exactly ONE JSON line):
+Run ONLY when the user explicitly requests implementation:
 
-```bash
-python3 <engine> "<intent doc path>" --fork-invocation-nonce "cs-$(date +%s)-$RANDOM"
-```
+1. **Resolve who implements:**
+   - **No model, company, or role named** → **Drafter (`claude`)** implements.
+     You may implement directly on a feature branch (never `main`/`master`,
+     keep changes uncommitted), then record provenance with zero model spend so
+     a future audit knows who implemented:
+     ```bash
+     python3 <engine> "<plan-or-intent-path>" --stage implement --record-implement --implementer claude
+     ```
+   - **User named a model, company/tool, or role** (e.g., *"have Gemini
+     implement it"*, *"have Google / Antigravity implement"*, *"have the
+     reviewer implement it"*, *"have GLM implement it"*):
+     Pass the target directly via `--implementer <spec>` (accepts `gemini`,
+     `google`, `antigravity`, `agy`, `reviewer`, `glm`, `z.ai`, `zcode`,
+     `claude`, `anthropic`, `drafter`):
+     ```bash
+     python3 <engine> "<plan-or-intent-path>" --stage implement \
+       --implementer "<model|company|role>" \
+       [--check "<cmd>"]...
+     ```
+2. **Isolation & outcomes:**
+   - `gemini` and `glm` implement in isolated git worktrees (the owner's
+     checkout stays untouched; provenance is saved to `impl-state.json`).
+   - Stop after implementation and report changed files / check results. Do
+     **NOT** run an audit or commit automatically.
+   - If the user wants the worktree diff applied without an audit, run
+     `python3 <engine> "<plan>" --stage implement --apply-impl`.
 
-No repo flags needed: the engine resolves the repo set itself (saved
-project sets by membership, else the intent doc's own repository). If the
-intent doc is not inside a git repository and the work targets a specific
-repo, pass `--link-repo <path>` explicitly.
+---
 
-Parse the last stdout line as JSON; surface `warnings` verbatim. Branch:
+## Stage 3 — Audit (opt-in; non-blocking deliberation → auditor fixes → implementer checks & learns → auto-commit)
 
-- consensus -> Stage 3
-- blocked-on-human -> ask the human each question from
-  `open_questions_file` IN THIS CHAT (options + reviewer recommendation),
-  fill `answer` fields, save as `<history_dir>/decisions.json`, re-run with
-  `--decisions "<file>"`. Repeat.
-- rate-limited -> tell the human; state is persisted; re-run later
-  continues. Do not retry now.
-- locked / plan-mismatch / error / interrupted -> report per the report's
-  `error`/`warnings`; fixes are re-running unchanged, re-reading the file,
-  or a fresh chat (stale fork context).
-
-## Stage 3 - implement
-
-On consensus: create/switch to a feature branch in each target repo
-(never implement on main/master; propose a branch name if creating).
-Implement the APPROACH from the intent doc. Keep changes uncommitted.
-
-**Who implements — the GLM option (0.10.0).** By default YOU implement.
-If the human says GLM should implement, or `countersign.implementer` is
-`glm` in `~/.countersign/config.json`, do NOT implement yourself: run the
-engine instead (background, same JSON contract):
-
-```bash
-python3 <engine> "<intent doc path>" --implement --implementer glm \
-  --fork-invocation-nonce "cs-<new-nonce>"
-```
-
-GLM then implements in isolated delegate worktrees (z.ai tokens are
-spent; the repos stay untouched). `rate-limited` means the z.ai quota
-refused or hit mid-run — the delegate run id is in the report and a
-re-run resumes it instead of starting over; tell the human and wait.
-Then run Stage 4 with `--verify --implementer glm` as well.
-
-## Stage 4 - verify + commit
-
-Re-run the engine in verify mode (background, same JSON contract):
+Run ONLY when the user explicitly requests an audit:
 
 ```bash
-python3 <engine> "<intent doc path>" --verify [--implementer glm] \
-  --fork-invocation-nonce "cs-<new-nonce>"
+python3 <engine> "<plan-or-intent-path>" --stage audit \
+  [--auditor "<model|company|role>"] \
+  [--check "<cmd>"]... \
+  [--no-commit]
 ```
 
-Pass `--implementer glm` whenever Stage 3 delegated: the engine reviews
-the delegate worktree diff (Claude reviews by default — the model that
-did not implement), blocking objections go back to the GLM session, and
-on a clean review the engine applies the diff, commits each repo through
-the same guarded gate, and cleans up the worktrees. `--verify-reviewer
-glm|claude` overrides who reviews (same model on both sides logs a
-warning — the point is a second opinion).
-
-The engine diffs each linked repo (merge-base with the default branch
-through the working tree), reviews against the intent doc, fixes blocking
-objections with a forked headless session between rounds, and on a clean
-review COMMITS each touched repo (refusing main/master; message carries
-minor-reviewer notes and a `countersign: verified` trailer). Branch:
-
-- verify-clean -> report the commit sha(s) and what the reviewer validated
-  (strengths) + any fyi_notes; remind the human that pushing is theirs.
-- verify-no-consensus -> show the remaining blocking objections; options:
-  fix together in-chat and re-run verify, or the human explicitly accepts
-  committing with objections on record (re-run and accept when the human
-  says so).
-- blocked-on-human / blocked-on-branch / rate-limited / others -> same
-  handling as Stage 2; branch-blocked means create the feature branch,
-  then re-run verify unchanged.
+- **Who audits:** Automatically derived from `impl-state.json` (or explicit
+  `--implementer`):
+  - `claude` implemented → **reviewer** (`gemini` by default, or `glm` if GLM
+    reviewed) audits.
+  - `gemini` or `glm` implemented → **Claude Code** audits.
+  - **Hard no-self-audit rule:** The engine refuses (`invalid-role-pairing`) if
+    implementer and auditor share a model family.
+- **How the 4 audit phases progress (non-blocking by default):**
+  - **Phase A (Report):** Auditor inspects the diff read-only and saves
+    `audit-findings-vNN.json`.
+  - **Phase B (Deliberation):** Implementer and Auditor deliberate until
+    consensus on `audit-fix-plan.json`.
+  - **Phase C (Auditor applies fix):** Auditor applies *only* the agreed fix in
+    an isolated/snapshotted worktree (`audit-fix-vNN.patch`).
+  - **Phase D (Implementer checks & learns):** Implementer inspects the patch
+    read-only (resuming its session when available), confirms `agree | disagree`,
+    and records `lessons_learned` in `audit-lessons.json`.
+  - **Auto-commit:** On `audit-clean` or `audit-verified`, the engine applies
+    any worktree diff and automatically commits each touched repo on its feature
+    branch (refusing `main`/`master`, user git identity, `countersign: verified`
+    trailer, never pushing). Pass `--no-commit` to opt out.
+- **Conductor mediation:**
+  - Because the design is already approved, do NOT interrupt the user with
+    routine checkpoints during an audit — pause/escalate ONLY on:
+    - `blocked-on-human` (`open_questions` / product decisions),
+    - `audit-deadlock` (exit 6: auditor & implementer couldn't converge),
+    - `audit-fix-disputed` (exit 8: implementer disagreed with auditor's fix —
+      nothing was applied or committed),
+    - `blocked-on-branch` (exit 5: repo sits on `main`/`master`),
+    - or any significant architectural/security finding you deem worth flagging.
+  - On `audit-clean` / `audit-verified`: report commit SHA(s), key findings
+    resolved, `strengths`, `fyi_notes`, and the implementer's `lessons_learned`
+    (and remind the user that `git push` is theirs).
