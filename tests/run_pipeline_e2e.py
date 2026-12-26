@@ -18,13 +18,15 @@ Scenarios:
       owner checkout untouched, nothing committed
   A4  Hard no-self-audit refusal: --auditor gemini after gemini impl (and
       --auditor claude after claude impl) -> invalid-role-pairing (exit 2)
-  H1  Future Antigravity CLI host (--drafter gemini): flips default reviewer
-      to claude, default implementer to gemini, default auditor to claude
+  H1  Antigravity host (--drafter gemini) with Claude as the only other
+      provider hooked up: claude reviews (nobody is asked), gemini implements,
+      claude audits. Real stubbed run, and the same as --dry-run
 """
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -89,6 +91,18 @@ def last_json(stdout: str) -> dict:
     return {}
 
 
+def hermetic_path(directory: Path) -> str:
+    """A PATH with the tools the engine and the stubs need, and no agent CLI."""
+    if not directory.is_dir():
+        directory.mkdir(parents=True)
+        for tool in ("git", "sh", "bash", "env", "test", "true", "false", "cat", "node",
+                     "printf", "python3"):
+            found = shutil.which(tool)
+            if found:
+                (directory / tool).symlink_to(found)
+    return str(directory)
+
+
 class Scene:
     def __init__(self, tmp: Path, name: str, branch: str = "feat/work"):
         self.name = name
@@ -98,6 +112,8 @@ class Scene:
         self.plan = make_plan(self.repo, f"plan-{name}.md")
         self.state = tmp / f"state-{name}"
         self.record = self.home / "agy-record.jsonl"
+        # No real agent CLI: what is hooked up does not depend on this machine
+        self.path = hermetic_path(tmp / "bin")
 
     def env(self, extra: dict | None = None) -> dict:
         e = os.environ.copy()
@@ -108,6 +124,7 @@ class Scene:
             "CS_AGY_RECORD": str(self.record),
             "CS_AGY_QUOTA_FILE": str(self.home / "quota.json"),
             "CS_AGY_MODE": "revise",
+            "PATH": self.path,
         })
         if extra:
             e.update(extra)
@@ -324,15 +341,21 @@ def main() -> None:
         check("A4 gemini impl + antigravity alias auditor refused up front",
               rc == 2 and rep.get("outcome") == "invalid-role-pairing", f"rc={rc} rep={rep}")
 
-        # ---- H1: Future Antigravity CLI host (--drafter gemini) ------------
-        print("scenario H1: future Antigravity CLI host (--drafter gemini) flips role defaults")
-        h1 = Scene(T, "h1")
-        rc, rep, err = h1.run(["--stage", "review", "--drafter", "gemini", "--dry-run"])
-        check("H1 --drafter gemini flips default reviewer=claude, implementer=gemini, auditor=claude",
-              rep.get("drafter") == "gemini"
-              and rep.get("reviewer") == "claude"
-              and rep.get("implementer") == "gemini"
-              and rep.get("auditor") == "claude", str(rep))
+        # ---- H1: Antigravity host ------------------------------------------
+        print("scenario H1: Antigravity host (--drafter gemini), Claude the only other provider")
+        for label, extra in (("dry run", ["--dry-run"]), ("real stubbed run", ["--step"])):
+            h1 = Scene(T, "h1" + label[0])
+            rc, rep, err = h1.run(["--stage", "review", "--drafter", "gemini", *extra])
+            check(f"H1 {label}: reviewer=claude is implied, implementer=gemini, auditor=claude",
+                  rc == (0 if "--step" in extra else rc)
+                  and rep.get("drafter") == "gemini"
+                  and rep.get("reviewer") == "claude"
+                  and rep.get("implementer") == "gemini"
+                  and rep.get("auditor") == "claude"
+                  and "only other provider hooked up" in err, f"rc={rc} {rep} {err[-400:]}")
+        state = json.loads((Path(rep["history_dir"]) / "review-state.json").read_text())
+        check("H1 the state records how the reviewer was chosen",
+              state.get("reviewer_source") == "implied", str(state))
 
     print(failures and f"\n{len(failures)} FAILURE(S): {failures}" or "\nALL PIPELINE E2E SCENARIOS PASS")
     sys.exit(1 if failures else 0)

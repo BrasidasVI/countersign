@@ -22,7 +22,14 @@ CS_CLAUDE_MODE):
   the full revision. CS_STUB_MODE=truncate2 truncates every reply.
   CS_STUB_MODE=spendlimit fails every call like the real CLI's monthly
   spend-limit error: JSON on stdout, exit 1, empty stderr.
+- "reviewing agent"      -> plan REVIEWER: approves. CS_STUB_MATRIX=1 (shared
+  by all stubs) makes a reviewer ask for a revision until the plan carries
+  one, and an auditor always report one finding.
 - anything else          -> replies "OK".
+`auth status` and `--version` answer like the real CLI; CS_CLAUDE_SIGNED_OUT=1
+signs it out. CS_CLAUDE_LIMIT_AT=2,3 makes those model calls hit a usage limit
+(CS_CLAUDE_FAIL_AT: any other error). Every model call is appended to
+calls.jsonl in the state dir: provider, arguments and the full prompt.
 Output: claude -p --output-format json shape {"result", "session_id", "usage"}.
 """
 import hashlib
@@ -32,7 +39,16 @@ import re
 import sys
 from pathlib import Path
 
+if sys.argv[1:3] == ["auth", "status"]:
+    signed_in = not os.environ.get("CS_CLAUDE_SIGNED_OUT")
+    print(json.dumps({"loggedIn": signed_in, "authMethod": "claude.ai"}))
+    sys.exit(0 if signed_in else 1)
+if sys.argv[1:] == ["--version"]:
+    print("2.1.0 (Claude Code)")
+    sys.exit(0)
+
 prompt = sys.stdin.read()
+MATRIX = bool(os.environ.get("CS_STUB_MATRIX"))
 mode = os.environ.get("CS_STUB_MODE", "")
 claude_mode = os.environ.get("CS_CLAUDE_MODE", "") or mode
 state_dir = Path(os.environ.get("CS_STUB_STATE_DIR",
@@ -44,6 +60,15 @@ key = hashlib.md5(key_source.encode()).hexdigest()[:12]
 counter = state_dir / f"{key}.count"
 n = (int(counter.read_text()) if counter.exists() else 0) + 1
 counter.write_text(str(n))
+with (state_dir / "calls.jsonl").open("a", encoding="utf-8") as f:
+    f.write(json.dumps({"provider": "claude", "n": n, "args": sys.argv[1:], "prompt": prompt,
+                        "cwd": os.getcwd()}) + "\n")
+if str(n) in os.environ.get("CS_CLAUDE_LIMIT_AT", "").split(","):
+    print(json.dumps({"is_error": True, "result": "Claude usage limit reached"}))
+    sys.exit(1)
+if str(n) in os.environ.get("CS_CLAUDE_FAIL_AT", "").split(","):
+    print(json.dumps({"is_error": True, "result": "internal server error"}))
+    sys.exit(1)
 
 if mode == "spendlimit":
     # The real claude CLI in -p --output-format json mode writes its errors as
@@ -155,7 +180,8 @@ elif "VERIFY FIX" in prompt:
 elif "VERIFY stage" in prompt:
     # verify-stage REVIEWER (claude reviewing the diff): same verdict schema
     # the GLM reviewer gets, so parse_verdict is exercised unchanged.
-    if claude_mode == "verifyonce" and n == 1 and "PRIOR VERIFY ROUNDS" not in prompt:
+    if MATRIX or (claude_mode == "verifyonce" and n == 1
+                  and "PRIOR VERIFY ROUNDS" not in prompt):
         verdict_reply({
             "verdict": "revise",
             "objections": [{"severity": "blocking",
@@ -196,6 +222,20 @@ elif "REVIEWER OBJECTIONS" in prompt:
     if mode == "truncate2" or (mode == "truncate"
                                and "PREVIOUS reply was TRUNCATED" not in prompt):
         result = truncated
+elif "You are the reviewing agent" in prompt:
+    if MATRIX and "## Stub revision" not in prompt:
+        verdict_reply({
+            "verdict": "revise",
+            "objections": [{"severity": "blocking", "point": "claude objection: no rollback",
+                            "suggestion": "describe the rollback"}],
+            "open_questions": [], "fyi_notes": [], "repos_touched": [],
+            "strengths": [], "summary": "stub claude wants a revision"})
+    else:
+        verdict_reply({
+            "verdict": "approve", "objections": [], "open_questions": [], "fyi_notes": [],
+            "repos_touched": [], "strengths": ["stub claude strength"],
+            "summary": "stub claude approves the plan"})
+    sys.exit(0)
 else:
     result = "OK"
 print(json.dumps({

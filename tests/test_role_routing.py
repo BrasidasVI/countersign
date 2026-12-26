@@ -5,7 +5,7 @@ Covers:
   - Model, company/tool, and role alias resolution (defaulting implementer to drafter)
   - Reviewer role resolution from recorded plan reviewer vs. config default
   - Hard no-self-audit enforcement (all 3 same-family pairings refused)
-  - Auto auditor flip under both Claude Code and future Antigravity CLI hosts
+  - Auditor choice under every host (selection.py, with stubbed sign-in checks)
   - Conductor check-in brief & delta_vs_prior computation
   - Deliberation & implementer fix-check structured JSON parsers
 """
@@ -19,6 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import pipeline_roles as pr  # noqa: E402
+import providers  # noqa: E402
+import selection  # noqa: E402
 from zcode_common import OrchestratorError  # noqa: E402
 
 failures: list[str] = []
@@ -42,6 +44,24 @@ def must_fail(name: str, fn, needle: str = "") -> None:
     check(name, False, "did not raise OrchestratorError")
 
 
+class Checks(providers.HookChecks):
+    """Hooked-up checks with a fixed answer."""
+
+    def __init__(self, *hooked_up):
+        super().__init__(None)
+        self.up = hooked_up
+
+    def _one(self, name):
+        return providers.HookStatus(name in self.up, name in self.up, "stubbed")
+
+
+def auditor(flag, *, implementer, drafter, plan_reviewer, up=("claude", "gemini")):
+    return selection.select_auditor(
+        flag=flag, state={}, implementer=implementer, drafter=drafter, reviewer_flag=None,
+        review_state={"reviewer": plan_reviewer, "reviewer_source": "explicit"}, section={},
+        checks=Checks(*up)).name
+
+
 def main() -> None:
     print("scenario 1: target alias resolution (models, companies, roles)")
     check("omitted implementer defaults to drafter (claude)",
@@ -59,10 +79,11 @@ def main() -> None:
         check(f"alias {alias!r} -> {expected}", got == expected, str(got))
     check("role 'reviewer' resolves to recorded GLM reviewer when GLM reviewed",
           pr.resolve_backend_target("reviewer", drafter="claude", reviewer="glm") == "glm")
-    check("role 'reviewer' resolves to Claude under future Gemini host",
-          pr.resolve_backend_target("reviewer", drafter="gemini", reviewer=None) == "claude")
+    must_fail("role 'reviewer' without a recorded or configured reviewer is refused, not guessed",
+              lambda: pr.resolve_backend_target("reviewer", drafter="gemini", reviewer=None),
+              needle="names nobody yet")
     must_fail("unknown target raises clear error",
-              lambda: pr.resolve_backend_target("openai", drafter="claude"),
+              lambda: pr.resolve_backend_target("mistral", drafter="claude"),
               needle="unknown target")
     must_fail("role alias rejected when allow_roles=False",
               lambda: pr.resolve_backend_target("reviewer", drafter="claude", allow_roles=False),
@@ -70,27 +91,27 @@ def main() -> None:
 
     print("scenario 2: auditor resolution & hard no-self-audit rule")
     check("claude implemented (gemini reviewed) -> gemini audits",
-          pr.resolve_auditor(None, implementer="claude", drafter="claude", plan_reviewer="gemini") == "gemini")
+          auditor(None, implementer="claude", drafter="claude", plan_reviewer="gemini") == "gemini")
     check("claude implemented (glm reviewed) -> glm audits",
-          pr.resolve_auditor(None, implementer="claude", drafter="claude", plan_reviewer="glm") == "glm")
+          auditor(None, implementer="claude", drafter="claude", plan_reviewer="glm") == "glm")
     check("gemini implemented (claude drafted) -> claude audits",
-          pr.resolve_auditor(None, implementer="gemini", drafter="claude", plan_reviewer="gemini") == "claude")
+          auditor(None, implementer="gemini", drafter="claude", plan_reviewer="gemini") == "claude")
     check("glm implemented (claude drafted) -> claude audits",
-          pr.resolve_auditor(None, implementer="glm", drafter="claude", plan_reviewer="gemini") == "claude")
-    check("future agy host: gemini implemented -> claude audits",
-          pr.resolve_auditor(None, implementer="gemini", drafter="gemini", plan_reviewer="claude") == "claude")
-    check("future agy host: claude implemented -> gemini audits",
-          pr.resolve_auditor(None, implementer="claude", drafter="gemini", plan_reviewer="claude") == "gemini")
+          auditor(None, implementer="glm", drafter="claude", plan_reviewer="gemini") == "claude")
+    check("agy host: gemini implemented -> claude audits",
+          auditor(None, implementer="gemini", drafter="gemini", plan_reviewer="claude") == "claude")
+    check("agy host: claude implemented -> gemini audits",
+          auditor(None, implementer="claude", drafter="gemini", plan_reviewer="claude") == "gemini")
     check("explicit non-matching auditor alias ('anthropic') accepted for gemini impl",
-          pr.resolve_auditor("anthropic", implementer="gemini", drafter="claude", plan_reviewer="gemini") == "claude")
+          auditor("anthropic", implementer="gemini", drafter="claude", plan_reviewer="gemini") == "claude")
     check("claude implemented + claude self-reviewed -> falls back to non-claude auditor (gemini)",
-          pr.resolve_auditor(None, implementer="claude", drafter="claude", plan_reviewer="claude") == "gemini")
+          auditor(None, implementer="claude", drafter="claude", plan_reviewer="claude") == "gemini")
     for same in ("claude", "gemini", "glm"):
         must_fail(f"hard refusal when implementer == auditor ({same})",
-                  lambda s=same: pr.resolve_auditor(s, implementer=s, drafter="claude", plan_reviewer="gemini"),
+                  lambda s=same: auditor(s, implementer=s, drafter="claude", plan_reviewer="gemini"),
                   needle="invalid role pairing")
     must_fail("hard refusal through company alias ('google' auditing 'gemini')",
-              lambda: pr.resolve_auditor("google", implementer="gemini", drafter="claude", plan_reviewer="gemini"),
+              lambda: auditor("google", implementer="gemini", drafter="claude", plan_reviewer="gemini"),
               needle="invalid role pairing")
 
     print("scenario 3: Conductor check-in brief & delta_vs_prior")

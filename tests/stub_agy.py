@@ -108,6 +108,7 @@ TOOLS = sorted([
 MODE = os.environ.get("CS_AGY_MODE", "revise")
 STATE_DIR = Path(os.environ.get("CS_STUB_STATE_DIR", tempfile.gettempdir())) / "cs-stub-state"
 STATE_DIR.mkdir(parents=True, exist_ok=True)
+MATRIX = bool(os.environ.get("CS_STUB_MATRIX"))     # see stub_claude.py
 ARGS = sys.argv[1:]
 
 
@@ -338,8 +339,15 @@ def _first_worktree():
     return None
 
 
+def _plan_is_revised():
+    return any("## Stub revision" in p.read_text(encoding="utf-8", errors="replace")
+               for p in (Path.cwd() / "countersign").glob("*.md"))
+
+
 def _verdict(prompt, n):
     verify = "VERIFY stage" in prompt
+    if MATRIX:
+        n = 1 if verify or not _plan_is_revised() else 2
     repo = "preflight-repo" if verify and _first_worktree() else "repoa"
     if MODE == "openq" and n == 1:
         return {"verdict": "approve", "objections": [],
@@ -390,6 +398,9 @@ def _model_call():
              "prompt_refs": sorted(set(re.findall(r"countersign/[A-Za-z0-9._-]+", prompt))),
              "reask": "not valid JSON" in prompt,
              "prompt_len": len(prompt), "env": _env_seen()})
+    with (STATE_DIR / "calls.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"provider": "gemini", "n": n, "args": argv, "prompt": prompt,
+                            "cwd": str(Path.cwd())}) + "\n")
     if MODE == "hang":
         time.sleep(600)
     usage = {"input_tokens": 15893, "output_tokens": 521, "thinking_tokens": 339,
@@ -570,6 +581,14 @@ def _model_call():
         structured = {"ok": True, "first_line": first}
     elif MODE == "nostructured" and n == 1:
         structured = None
+    elif schema is None and "REVIEWER OBJECTIONS" in prompt:
+        # the drafter's turn: the revised plan comes back as plain text
+        plan = re.search(r"=== CURRENT PLAN ===\n(.*?)\n=== END PLAN ===", prompt, re.DOTALL)
+        response = (plan.group(1).strip() if plan else "STUB PLAN") + (
+            "\n\n## Stub revision\n\nAll reviewer objections addressed by gemini.\n")
+        emit({"conversation_id": conversation_id, "status": "SUCCESS", "response": response,
+              "duration_seconds": 5.0, "num_turns": 1, "usage": usage})
+        return
     else:
         structured = _verdict(prompt, n)
     if structured is not None:

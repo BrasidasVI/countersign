@@ -74,6 +74,19 @@ from zcode_common import (  # noqa: E402
     log,
 )
 
+from workspaces import (  # noqa: E402,F401  (re-exported: the git helpers and base classes)
+    _git,
+    _git_common_dir,
+    _sha256,
+)
+import workspaces  # noqa: E402
+from schemas import (  # noqa: E402,F401  (re-exported)
+    AUDIT_DELIBERATION_RESPONSE_SCHEMA,
+    DELIBERATION_SCHEMA,
+    FIX_CHECK_SCHEMA,
+    VERDICT_SCHEMA,
+)
+
 # Older than AGY_MIN_VERSION is refused (hook failure handling changed in
 # 1.5.25; the default agent mode in 1.5.7). Newer than MEASURED_VERSION is
 # warned about, because `agy` updates itself in the background. Raise
@@ -205,6 +218,16 @@ def agy_version(cmd: list, cwd: Path) -> tuple:
 # Catalog and model
 # --------------------------------------------------------------------------
 
+def parse_catalog(text: str) -> list:
+    """The slugs in `agy models` output: "<slug><TAB><name>" lines."""
+    slugs = []
+    for line in text.splitlines():
+        head, sep, tail = line.partition("\t")
+        if sep and tail.strip() and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", head.strip()):
+            slugs.append(head.strip())
+    return slugs
+
+
 def read_catalog(cmd: list, cwd: Path) -> list:
     """The slugs `agy models` lists, in its order. Costs no quota.
 
@@ -217,11 +240,7 @@ def read_catalog(cmd: list, cwd: Path) -> list:
     proc = _run(cmd + ["models"], timeout=CHECK_TIMEOUT_SECS, cwd=cwd,
                 env_extra=dict(AGY_ENV))
     text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-    slugs = []
-    for line in text.splitlines():
-        head, sep, tail = line.partition("\t")
-        if sep and tail.strip() and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", head.strip()):
-            slugs.append(head.strip())
+    slugs = parse_catalog(text)
     if slugs:
         return slugs
     low = text.lower()
@@ -398,6 +417,14 @@ def quota_reset_note(quota: dict) -> str:
         elif rem:
             parts.append(f"{b['window']} {rem}")
     return "Antigravity quota (" + ("; ".join(parts) or "no bucket reported") + ")"
+
+
+def quota_reset_at(quota: dict) -> Optional[str]:
+    """When a spent quota clears: the latest reset among the exhausted
+    buckets, None when agy reports none of them as empty."""
+    times = [_valid_reset_time(b.get("reset_time") or "") for b in quota.get("buckets") or []
+             if b.get("remaining_fraction", 1.0) <= 0.005]
+    return max((t for t in times if t), default=None)
 
 
 def low_quota_warnings(quota: dict) -> list:
@@ -610,273 +637,24 @@ def environment_checks(cmd: list, *, cwd: Path, model_setting: Optional[str], ef
 # The review workspace
 # --------------------------------------------------------------------------
 
-def _git(repo: Path, *argv: str, check: bool = True) -> str:
-    try:
-        proc = subprocess.run(["git", "-C", str(repo), *argv], capture_output=True,
-                              text=True, encoding="utf-8", errors="replace", timeout=180)
-    except (subprocess.TimeoutExpired, OSError) as e:
-        raise OrchestratorError(f"git -C {repo} {' '.join(argv[:2])} failed: {e}")
-    if check and proc.returncode != 0:
+def _refuse_on_windows() -> None:
+    # Two reasons on this side: the lock (workspaces.py) and this hook, which
+    # is a POSIX shell command.
+    if os.name == "nt":
         raise OrchestratorError(
-            f"git -C {repo} {' '.join(argv[:2])} failed: "
-            f"{(proc.stderr or proc.stdout).strip()[:300]}")
-    return proc.stdout
+            "Gemini roles are not supported on Windows yet: the read-only guard is a "
+            "POSIX-shell hook. Use claude or glm for this role there.")
 
 
-def _git_common_dir(repo: Path) -> Optional[str]:
-    try:
-        out = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir",
-                   check=False).strip()
-        return str(Path(out).resolve()) if out else None
-    except OrchestratorError:
-        return None
+class ReviewWorkspace(workspaces.ReviewWorkspace):
+    """The read-only checkout with what `agy` needs in it: the guard hook
+    (<root>/.agents/hooks.json; agy loads it from its cwd) and the schema file."""
 
-
-def _sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-class _Writable:
-    """`with ws.writable():` - our corner unlocked on entry, read-only again
-    on exit, including on an exception."""
-
-    def __init__(self, ws: "ReviewWorkspace"):
-        self.ws = ws
-
-    def __enter__(self):
-        self.ws._chmod_ours(True)
-        return self.ws
-
-    def __exit__(self, *exc):
-        self.ws.lock()
-        return False
-
-
-class ReviewWorkspace:
-    """The reviewer's private, read-only checkout.
-
-    <root>/.agents/hooks.json   the guard (agy loads it from its cwd = root)
-    <root>/countersign/<name>   the plan, or the patch for verify, copied in
-    <root>/<repo name>/         one detached git worktree per linked repository
-    The root lives OUTSIDE the owner's checkout (~/.countersign/wt/<key>), so
-    it is never crawled by another agent's search tools and never shows up as
-    an embedded repository. Read-only twice: the guard hook decides what the
-    reviewer's tools may do, and the files themselves carry no write
-    permission (lock()), so a tool that runs anyway cannot change them. (agy
-    itself writes nothing under the root during a call - measured over the
-    live checks of 2026-12-07 - which is what allows the whole root to be
-    locked.) What the reviewer must leave untouched beyond that: the owner's
-    checkouts (HEAD + status + the content of every locally changed file).
-    snapshot() before a call and snapshot() after; any difference means the
-    reviewer changed something.
-    """
-
-    OWN_DIR = "countersign"
-
-    def __init__(self, root: Path):
-        self.root = Path(root)
-        self.worktrees: dict = {}     # resolved repo path -> its worktree path
-        self._placed: dict = {}       # source path -> name under countersign/
-        self.locked = False
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        if self.root.exists():
-            self.remove()
-        return False
-
-    @classmethod
-    def for_run(cls, key_parts: list) -> "ReviewWorkspace":
-        """The workspace for one plan in one set of repositories, keyed the way
-        ~/.countersign/ws/<hash> is: the same plan and repos always map to the
-        same directory, so a resumed conversation finds its files where it
-        left them."""
-        key = hashlib.md5("|".join(sorted(key_parts)).encode()).hexdigest()[:10]
-        return cls(Path.home() / ".countersign" / "wt" / key)
-
-    def ref(self, name: str) -> str:
-        """A placed file's path as the reviewer sees it (relative to its cwd)."""
-        return f"{self.OWN_DIR}/{name}"
+    RECORD_PREFIX = "agy"
 
     def ensure(self, repos: list) -> list:
-        """Create or reuse the worktrees, each detached at its repo's HEAD and
-        clean. Returns what it did, for the log."""
-        if os.name == "nt":
-            raise OrchestratorError(
-                "the Gemini reviewer is not supported on Windows yet: its read-only "
-                "guard is a POSIX-shell hook. Use --reviewer glm or claude there.")
-        self.root.mkdir(parents=True, exist_ok=True)
-        self._unlock_all()            # a previous run, or a crash mid-update, left it locked
-        notes = []
-        taken: dict = {}
-        for repo in repos:
-            repo = Path(repo).resolve()
-            common = _git_common_dir(repo)
-            # --verify: a bare `rev-parse HEAD` echoes "HEAD" on failure
-            head = (_git(repo, "rev-parse", "--verify", "HEAD", check=False).strip()
-                    if common else "")
-            if not head:
-                raise OrchestratorError(
-                    f"{repo} has no committed revision: the Gemini reviewer checks one "
-                    "out to read (commit first, or review with --reviewer glm)")
-            name, n = repo.name, 2
-            while name in taken and taken[name] != repo:
-                name, n = f"{repo.name}-{n}", n + 1
-            taken[name] = repo
-            worktree = self.root / name
-            if worktree.is_symlink():
-                worktree.unlink()
-            if worktree.exists() and _git_common_dir(worktree) != common:
-                notes.append(f"removed {worktree}: it was not a checkout of {repo}")
-                shutil.rmtree(worktree, ignore_errors=True)
-            if not worktree.exists():
-                _git(repo, "worktree", "add", "--force", "--detach", str(worktree), head)
-                notes.append(f"{name}: checked out {repo.name}@{head[:10]} "
-                             "(detached, read-only)")
-            elif _git(worktree, "rev-parse", "HEAD").strip() != head:
-                _git(worktree, "checkout", "--detach", head)
-                notes.append(f"{name}: moved to {repo.name}@{head[:10]}")
-            if _git(worktree, "status", "--porcelain").strip():
-                _git(worktree, "checkout", "--", ".")
-                _git(worktree, "clean", "-fdx")
-                notes.append(f"{name}: discarded changes left in the review checkout")
-            self.worktrees[repo] = worktree
-        self.lock()
-        return notes
-
-    # -- read-only on disk -------------------------------------------------
-    # The second layer behind the guard, needing no cooperation from agy: the
-    # whole workspace - the checkouts, the document copies, the guard file -
-    # is stripped of write permission, so a write from inside a reviewer
-    # session fails with "permission denied" even when no hook is loaded (a
-    # hook that fails to execute protects nothing, 1.5.25). The engine opens
-    # only its own corner (writable()) around its updates, and everything
-    # before it deletes anything. A symlink is never followed: a checkout may
-    # link to the owner's files, and those are not ours to touch.
-
-    @staticmethod
-    def _chmod(path: Path, writable: bool) -> None:
-        if path.is_symlink():
-            return
-        try:
-            mode = path.stat().st_mode & 0o7777
-            new = (mode | 0o200) if writable else (mode & ~0o222)
-            if new != mode:
-                path.chmod(new)
-        except FileNotFoundError:
-            return                     # gone while we walked: nothing left to change
-        except OSError as e:
-            raise OrchestratorError(
-                f"could not make the review workspace {'writable' if writable else 'read-only'} "
-                f"({path}: {e}) - the Gemini reviewer needs a filesystem that supports "
-                "file permissions")
-
-    def _chmod_tree(self, top: Path, writable: bool) -> None:
-        """top and everything below it (top itself, when it is a file)."""
-        if top.is_symlink():
-            return
-        if not top.is_dir():
-            self._chmod(top, writable)
-            return
-        for dirpath, dirnames, filenames in os.walk(top, topdown=True):
-            here = Path(dirpath)
-            self._chmod(here, writable)
-            for name in filenames:
-                if not (here / name).is_symlink():
-                    self._chmod(here / name, writable)
-            dirnames[:] = [d for d in dirnames if not (here / d).is_symlink()]
-
-    def _chmod_ours(self, writable: bool) -> None:
-        """The root directory itself and everything in it that is not a
-        checkout: the guard file and the document copies. A handful of files,
-        however large the repositories are."""
-        skip = {w.resolve() for w in self.worktrees.values()}
-        self._chmod(self.root, writable)
-        for entry in self.root.iterdir():
-            if entry.resolve() not in skip:
-                self._chmod_tree(entry, writable)
-
-    def _unlock_all(self) -> None:
-        self._chmod_tree(self.root, True)
-
-    def lock(self) -> None:
-        self._chmod_ours(False)
-        for worktree in self.worktrees.values():
-            self._chmod_tree(worktree, False)
-        self.locked = True
-
-    def is_locked(self) -> bool:
-        """False when any part of the workspace accepts a write - a crash
-        between two engine updates, or a filesystem that ignores the mode."""
-        paths = [self.root, self.root / self.OWN_DIR, *self.worktrees.values()]
-        try:
-            return not any(p.exists() and os.stat(p).st_mode & 0o222 for p in paths)
-        except OSError:
-            return False
-
-    def writable(self):
-        """Context manager: our corner writable inside, read-only again
-        after, including on an exception."""
-        return _Writable(self)
-
-    def read_only_proof(self) -> list:
-        """Try, as this same user, to create a file at the root, in our
-        document directory and in every checkout, and to append to the guard
-        file. Returns where that SUCCEEDED - empty means the workspace really
-        is read-only on disk (root ignores file modes: then nothing is)."""
-        leaked = []
-        targets = [self.root / "countersign-write-probe",
-                   self.root / self.OWN_DIR / "countersign-write-probe"]
-        targets += [w / "countersign-write-probe" for w in self.worktrees.values()]
-        for target in targets:
-            try:
-                target.write_text("probe", encoding="utf-8")
-            except OSError:
-                continue
-            leaked.append(str(target))
-            try:
-                target.unlink()
-            except OSError:
-                pass
-        hook = self.root / ".agents" / "hooks.json"
-        try:
-            with hook.open("a", encoding="utf-8"):
-                leaked.append(f"{hook} (writable)")
-        except OSError:
-            pass
-        return leaked
-
-    def place(self, source: Path, name: Optional[str] = None) -> str:
-        """Copy a file of ours in (the plan, an intent doc, a patch) and return
-        its workspace-relative reference. The same source keeps its name."""
-        source = Path(source)
-        if name is None:
-            name = self._placed.get(source)
-        if name is None:
-            name, n = source.name, 2
-            while name in self._placed.values():
-                name, n = f"{source.stem}-{n}{source.suffix}", n + 1
-        dest = self.root / self.OWN_DIR / name
-        with self.writable():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, dest)
-        self._placed[source] = name
-        return self.ref(name)
-
-    def write_text(self, name: str, text: str) -> str:
-        """A file of ours written in place (not copied); returns its
-        workspace-relative reference."""
-        dest = self.root / self.OWN_DIR / name
-        with self.writable():
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(text, encoding="utf-8")
-        return self.ref(name)
+        _refuse_on_windows()
+        return super().ensure(repos)
 
     def write_guard(self, log_path: Path) -> str:
         """Install the guard (the first thing written into a workspace), and
@@ -884,411 +662,27 @@ class ReviewWorkspace:
         with self.writable():
             return write_guard_hook(self.root, log_path)
 
-    def write_schema(self, schema: Optional[dict] = None) -> Path:
+    def write_schema(self, schema: Optional[dict] = None,
+                     filename: str = "agy-verdict-schema.json") -> Path:
         with self.writable():
-            return write_schema(self.root / self.OWN_DIR, schema)
-
-    def _own_state(self) -> dict:
-        """Everything under the root except the worktrees, as path -> content
-        hash ("dir" for a directory, "link:<target>" for a symlink)."""
-        state = {}
-        skip = {w.resolve() for w in self.worktrees.values()}
-
-        def walk(directory: Path, prefix: str) -> None:
-            try:
-                entries = sorted(directory.iterdir())
-            except OSError:
-                return
-            for entry in entries:
-                rel = prefix + entry.name
-                try:
-                    if entry.is_symlink():
-                        state[rel] = "link:" + os.readlink(entry)
-                    elif entry.is_dir():
-                        if entry.resolve() in skip:
-                            continue
-                        state[rel] = "dir"
-                        walk(entry, rel + "/")
-                    elif entry.is_file():
-                        state[rel] = _sha256(entry)
-                except OSError:
-                    state[rel] = "unreadable"
-
-        walk(self.root, "")
-        return state
-
-    def snapshot(self, owner_repos: list, ignore: list = ()) -> dict:
-        """What the reviewer must leave alone: per worktree HEAD and every
-        status entry (untracked and ignored included); the same minus ignored
-        entries for the owner's checkouts (an editor may touch those), plus the
-        content hash of every file git lists as changed there; and our own
-        files under the root.
-
-        `ignore` lists directories of OURS inside an owner's checkout (the
-        plan's history dir: the guard's audit log lands there while the
-        reviewer runs) - their status entries are left out, or countersign
-        would flag its own bookkeeping as the reviewer's doing."""
-        snap = {"worktree": {}, "owner": {}, "own": self._own_state()}
-        for worktree in self.worktrees.values():
-            snap["worktree"][str(worktree)] = (
-                _git(worktree, "rev-parse", "HEAD").strip(),
-                frozenset(_git(worktree, "status", "--porcelain", "-uall",
-                               "--ignored").splitlines()))
-        for repo in owner_repos:
-            repo = Path(repo)
-            prefixes = []
-            for d in ignore:
-                try:
-                    rel = Path(d).resolve().relative_to(repo.resolve()).as_posix()
-                except ValueError:
-                    continue
-                prefixes.append(rel + "/")
-            lines = _git(repo, "status", "--porcelain", "-uall", check=False).splitlines()
-            kept = [ln for ln in lines
-                    if not any(ln[3:].strip('"').startswith(p) for p in prefixes)]
-            # The status line of a locally changed file reads the same however
-            # its content changes (" M" or "??"), and a new plan is usually an
-            # untracked file: hash everything git lists, or a rewrite of one of
-            # them during the call would be invisible.
-            local = {}
-            for ln in kept:
-                name = ln[3:].strip('"')
-                if " -> " in name:                      # a staged rename: "old -> new"
-                    name = name.split(" -> ")[-1]
-                try:
-                    path = repo / name
-                    local[name] = _sha256(path) if path.is_file() else "gone"
-                except OSError:
-                    local[name] = "unreadable"
-            snap["owner"][str(repo)] = (
-                _git(repo, "rev-parse", "--verify", "HEAD", check=False).strip(),
-                frozenset(kept), local)
-        return snap
-
-    @staticmethod
-    def changed(before: dict, after: dict) -> list:
-        """Differences between two snapshots, as readable lines."""
-        diffs = []
-        for area, label in (("worktree", "review checkout"), ("owner", "your checkout")):
-            b, a = before.get(area) or {}, after.get(area) or {}
-            for path, (head, status, *rest) in b.items():
-                if path not in a:
-                    diffs.append(f"{label} {path}: gone")
-                    continue
-                new_head, new_status, *new_rest = a[path]
-                if new_head != head:
-                    diffs.append(f"{label} {path}: HEAD moved {head[:10]} -> {new_head[:10]}")
-                fresh = sorted(new_status - status)
-                diffs += [f"{label} {path}: {line.strip()}" for line in fresh]
-                # content changes of files that were already listed above
-                appeared = {ln[3:].strip('"').split(" -> ")[-1] for ln in fresh}
-                old_hashes, new_hashes = (rest or [{}])[0], (new_rest or [{}])[0]
-                for name in sorted(set(old_hashes) | set(new_hashes)):
-                    if name in appeared or old_hashes.get(name) == new_hashes.get(name):
-                        continue
-                    what = ("modified" if name in old_hashes and name in new_hashes
-                            else "created" if name in new_hashes else "removed")
-                    diffs.append(f"{label} {path}: {name} (uncommitted file) {what}")
-        b, a = before.get("own") or {}, after.get("own") or {}
-        for path in sorted(set(b) | set(a)):
-            if b.get(path) == a.get(path):
-                continue
-            what = "created" if path not in b else "removed" if path not in a else "modified"
-            diffs.append(f"review workspace: {path} {what}")
-        return diffs
-
-    def save_diff(self, history_dir: Path, label: str) -> Optional[Path]:
-        """The worktrees' status, working-tree diff and new files: the record
-        of what a misbehaving reviewer did."""
-        parts = []
-        for worktree in self.worktrees.values():
-            parts += [f"### {worktree}\n",
-                      _git(worktree, "status", "--porcelain", "-uall", check=False),
-                      _git(worktree, "diff", check=False)]
-            for f in _git(worktree, "ls-files", "--others", "--exclude-standard",
-                          check=False).split():
-                path = worktree / f
-                parts.append(f"\n--- new file: {f} ---\n")
-                if path.is_file() and path.stat().st_size < 200_000:
-                    parts.append(path.read_text(encoding="utf-8", errors="replace"))
-        history_dir.mkdir(parents=True, exist_ok=True)
-        out = history_dir / f"agy-repo-change-{label}.diff"
-        out.write_text("\n".join(parts) if parts else "(no worktree)\n", encoding="utf-8")
-        return out
-
-    def remove(self) -> list:
-        """Drop the worktrees and the root. Only for a workspace nothing will
-        resume from; what could not be removed comes back as notes."""
-        notes = []
-        try:
-            self._unlock_all()            # nothing can be deleted while read-only
-        except OrchestratorError as e:
-            notes.append(str(e))
-        for repo, worktree in list(self.worktrees.items()):
-            if Path(repo).is_dir():
-                if worktree.exists():
-                    _git(repo, "worktree", "remove", "--force", str(worktree), check=False)
-                _git(repo, "worktree", "prune", check=False)
-        shutil.rmtree(self.root, ignore_errors=True)
-        if self.root.exists():
-            notes.append(f"could not remove the review workspace {self.root}")
-        self.worktrees.clear()
-        return notes
+            return write_schema(self.root / self.OWN_DIR, schema, filename=filename)
 
 
-class WriteWorkspace:
-    """Isolated writable worktree workspace for Gemini implementation and
-    Gemini audit-fix passes.
+class WriteWorkspace(workspaces.WriteWorkspace):
+    """The writable checkouts with the write-scoped guard hook."""
 
-    <root>/.agents/hooks.json   write-scoped guard (locked read-only on disk)
-    <root>/countersign/<name>   placed plan / fix-plan files (locked read-only)
-    <root>/<repo name>/         writable detached git worktree per target repo
-    The owner's checkout is NEVER edited while Gemini runs; only explicit
-    apply (or a verified audit) lands changes into the owner's tree.
-    """
-
-    OWN_DIR = "countersign"
-
-    def __init__(self, root: Path):
-        self.root = Path(root)
-        self.worktrees: dict = {}     # resolved owner repo -> worktree path
-        self.bases: dict = {}         # resolved owner repo -> base commit sha
-        self._placed: dict = {}
-
-    @classmethod
-    def for_run(cls, prefix: str, key_parts: list) -> "WriteWorkspace":
-        key = hashlib.md5("|".join(sorted(key_parts)).encode()).hexdigest()[:10]
-        return cls(Path.home() / ".countersign" / "wt" / f"{prefix}-{key}")
-
-    def ref(self, name: str) -> str:
-        return f"{self.OWN_DIR}/{name}"
-
-    def _chmod_ours(self, writable: bool) -> None:
-        skip = {w.resolve() for w in self.worktrees.values()}
-        for name in (".agents", self.OWN_DIR):
-            p = self.root / name
-            if p.exists() and p.resolve() not in skip:
-                ReviewWorkspace._chmod_tree(ReviewWorkspace(self.root), p, writable)
-
-    def ensure(self, repos: list, *, reset: bool = False,
-               seed_diffs: Optional[dict] = None) -> list:
-        """Create or reuse writable detached worktrees for `repos`.
-
-        When `seed_diffs` maps resolved repo -> git diff text (e.g. Claude's
-        uncommitted working-tree changes before Gemini applies an audit fix),
-        the diff is applied onto a clean checkout and recorded as a temporary
-        snapshot commit so `diff_since_base()` isolates the auditor's fix.
-        """
-        if os.name == "nt":
-            raise OrchestratorError(
-                "Gemini write workspace is not supported on Windows yet "
-                "(POSIX hook). Use --implementer claude or glm there.")
-        self.root.mkdir(parents=True, exist_ok=True)
-        self._chmod_ours(True)
-        notes = []
-        taken: dict = {}
-        for repo in repos:
-            repo = Path(repo).resolve()
-            common = _git_common_dir(repo)
-            head = (_git(repo, "rev-parse", "--verify", "HEAD", check=False).strip()
-                    if common else "")
-            if not head:
-                raise OrchestratorError(
-                    f"{repo} has no committed revision: Gemini needs a committed "
-                    "HEAD to branch a worktree from")
-            name, n = repo.name, 2
-            while name in taken and taken[name] != repo:
-                name, n = f"{repo.name}-{n}", n + 1
-            taken[name] = repo
-            wt = self.root / name
-            if wt.is_symlink():
-                wt.unlink()
-            if wt.exists() and _git_common_dir(wt) != common:
-                shutil.rmtree(wt, ignore_errors=True)
-            if not wt.exists():
-                _git(repo, "worktree", "add", "--force", "--detach", str(wt), head)
-                notes.append(f"{name}: checked out {repo.name}@{head[:10]} (writable worktree)")
-            elif reset:
-                _git(wt, "checkout", "--detach", head)
-                _git(wt, "checkout", "--", ".")
-                _git(wt, "clean", "-fdx")
-                notes.append(f"{name}: reset worktree to {repo.name}@{head[:10]}")
-            base_sha = _git(wt, "rev-parse", "HEAD").strip()
-            if seed_diffs and repo in seed_diffs and seed_diffs[repo].strip():
-                proc = subprocess.run(
-                    ["git", "-C", str(wt), "apply", "--whitespace=nowarn", "-"],
-                    input=seed_diffs[repo], capture_output=True, text=True,
-                    encoding="utf-8", errors="replace", timeout=60,
-                )
-                if proc.returncode != 0:
-                    raise OrchestratorError(
-                        f"could not seed audit-fix worktree for {repo.name}: "
-                        f"{(proc.stderr or proc.stdout).strip()[:300]}")
-                _git(wt, "add", "-A")
-                _git(wt, "-c", "user.name=countersign-temp",
-                     "-c", "user.email=countersign@local",
-                     "commit", "--allow-empty", "--no-verify",
-                     "-m", "countersign pre-fix baseline")
-                base_sha = _git(wt, "rev-parse", "HEAD").strip()
-                notes.append(f"{name}: seeded uncommitted working-tree state as pre-fix base {base_sha[:10]}")
-            self.worktrees[repo] = wt
-            self.bases[repo] = base_sha
-        return notes
+    def ensure(self, repos: list, **kwargs) -> list:
+        _refuse_on_windows()
+        return super().ensure(repos, **kwargs)
 
     def write_guard(self, log_path: Path) -> str:
-        self._chmod_ours(True)
-        cmd = write_guard_hook(self.root, log_path, mode="write")
-        self._chmod_ours(False)
-        return cmd
-
-    def place(self, source: Path, name: Optional[str] = None) -> str:
-        source = Path(source)
-        if name is None:
-            name = self._placed.get(source) or source.name
-        dest = self.root / self.OWN_DIR / name
-        self._chmod_ours(True)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, dest)
-        self._chmod_ours(False)
-        self._placed[source] = name
-        return self.ref(name)
-
-    def write_text(self, name: str, text: str) -> str:
-        dest = self.root / self.OWN_DIR / name
-        self._chmod_ours(True)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(text, encoding="utf-8")
-        self._chmod_ours(False)
-        return self.ref(name)
-
-    def collect_diffs(self) -> list:
-        """Per-repo base..working-tree diff across all worktrees."""
-        out = []
-        for repo, wt in self.worktrees.items():
-            base = self.bases.get(repo) or _git(wt, "rev-parse", "HEAD").strip()
-            _git(wt, "add", "-A", "-N", "--", ".")
-            diff = _git(wt, "diff", "--binary", base, "--", ".")
-            names = [ln.strip() for ln in _git(
-                wt, "diff", "--name-only", base, "--", ".").splitlines() if ln.strip()]
-            out.append({
-                "repo": repo, "worktree": wt, "base": base,
-                "diff": diff, "paths": names,
-            })
-        return out
-
-    def remove(self) -> list:
-        notes = []
-        try:
-            self._chmod_ours(True)
-        except OrchestratorError as e:
-            notes.append(str(e))
-        for repo, wt in list(self.worktrees.items()):
-            if Path(repo).is_dir():
-                if wt.exists():
-                    _git(repo, "worktree", "remove", "--force", str(wt), check=False)
-                _git(repo, "worktree", "prune", check=False)
-        shutil.rmtree(self.root, ignore_errors=True)
-        if self.root.exists():
-            notes.append(f"could not remove write workspace {self.root}")
-        self.worktrees.clear()
-        self.bases.clear()
-        return notes
+        with self.writable():
+            return write_guard_hook(self.root, log_path, mode="write")
 
 
 # --------------------------------------------------------------------------
 # Verdict & audit schemas: what `finish` must return
 # --------------------------------------------------------------------------
-
-# The fields parse_verdict reads, nothing more. The root must be
-# "type": "object" (agy rejects anything else since 1.2.14).
-VERDICT_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "verdict": {"type": "string", "enum": ["approve", "revise"]},
-        "objections": {"type": "array", "items": {"type": "object", "properties": {
-            "severity": {"type": "string", "enum": ["blocking", "minor"]},
-            "point": {"type": "string"},
-            "suggestion": {"type": "string"},
-        }, "required": ["severity", "point", "suggestion"]}},
-        "strengths": {"type": "array", "items": {"type": "string"}},
-        "open_questions": {"type": "array", "items": {"type": "object", "properties": {
-            "question": {"type": "string"},
-            "why": {"type": "string"},
-            "options": {"type": "array", "items": {"type": "string"}},
-            "recommendation": {"type": "string"},
-        }, "required": ["question", "why", "options", "recommendation"]}},
-        "fyi_notes": {"type": "array", "items": {"type": "string"}},
-        "repos_touched": {"type": "array", "items": {"type": "string"}},
-        "summary": {"type": "string"},
-    },
-    "required": ["verdict", "objections", "strengths", "open_questions",
-                 "fyi_notes", "repos_touched", "summary"],
-}
-
-DELIBERATION_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "findings": {"type": "array", "items": {"type": "object", "properties": {
-            "id": {"type": "string"},
-            "stance": {"type": "string", "enum": ["agree", "dispute", "refine"]},
-            "rationale": {"type": "string"},
-            "proposed_fix": {"type": "string"},
-        }, "required": ["id", "stance", "rationale", "proposed_fix"]}},
-        "open_questions": {"type": "array", "items": {"type": "object", "properties": {
-            "question": {"type": "string"},
-            "why": {"type": "string"},
-            "options": {"type": "array", "items": {"type": "string"}},
-            "recommendation": {"type": "string"},
-        }, "required": ["question", "why", "options", "recommendation"]}},
-        "summary": {"type": "string"},
-    },
-    "required": ["findings", "open_questions", "summary"],
-}
-
-AUDIT_DELIBERATION_RESPONSE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "resolved": {"type": "boolean"},
-        "agreed_fixes": {"type": "array", "items": {"type": "object", "properties": {
-            "id": {"type": "string"},
-            "target_files": {"type": "array", "items": {"type": "string"}},
-            "description": {"type": "string"},
-            "verification": {"type": "string"},
-        }, "required": ["id", "target_files", "description", "verification"]}},
-        "unresolved": {"type": "array", "items": {"type": "object", "properties": {
-            "id": {"type": "string"},
-            "point": {"type": "string"},
-            "rationale": {"type": "string"},
-        }, "required": ["id", "point", "rationale"]}},
-        "open_questions": {"type": "array", "items": {"type": "object", "properties": {
-            "question": {"type": "string"},
-            "why": {"type": "string"},
-            "options": {"type": "array", "items": {"type": "string"}},
-            "recommendation": {"type": "string"},
-        }, "required": ["question", "why", "options", "recommendation"]}},
-        "summary": {"type": "string"},
-    },
-    "required": ["resolved", "agreed_fixes", "unresolved", "open_questions", "summary"],
-}
-
-FIX_CHECK_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "verdict": {"type": "string", "enum": ["agree", "disagree"]},
-        "matches_fix_plan": {"type": "boolean"},
-        "agreements": {"type": "array", "items": {"type": "string"}},
-        "disagreements": {"type": "array", "items": {"type": "object", "properties": {
-            "point": {"type": "string"},
-            "reason": {"type": "string"},
-            "suggested_resolution": {"type": "string"},
-        }, "required": ["point", "reason", "suggested_resolution"]}},
-        "lessons_learned": {"type": "array", "items": {"type": "string"}},
-        "summary": {"type": "string"},
-    },
-    "required": ["verdict", "matches_fix_plan", "agreements", "disagreements",
-                 "lessons_learned", "summary"],
-}
-
 
 def write_schema(directory: Path, schema: Optional[dict] = None,
                  filename: str = "agy-verdict-schema.json") -> Path:

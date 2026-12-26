@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """pipeline_stages - stepped Conductor review, role-routed implementation
-(including Gemini isolated worktrees), and 4-phase deliberative audit.
+(in isolated worktrees for providers that need them), and 4-phase deliberative
+audit. Which provider fills a role is never tested here: the adapters
+(providers.py) say what they can do.
 
 Separated from countersign_loop.py to keep the orchestration engine modular
 while reusing all existing CLI adapters, fork policy, snapshot, and git commit
@@ -17,8 +19,16 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import agy_client  # noqa: E402
 import pipeline_roles  # noqa: E402
+import providers  # noqa: E402
+import selection  # noqa: E402
+import workspaces  # noqa: E402
+from schemas import (  # noqa: E402
+    AUDIT_DELIBERATION_RESPONSE_SCHEMA,
+    DELIBERATION_SCHEMA,
+    FIX_CHECK_SCHEMA,
+    VERDICT_SCHEMA,
+)
 from zcode_common import OrchestratorError, log  # noqa: E402
 
 
@@ -26,63 +36,17 @@ from zcode_common import OrchestratorError, log  # noqa: E402
 # Shared helpers
 # --------------------------------------------------------------------------
 
-def _accumulate(usage_by_agent: dict, usage: dict, backend: str, cl) -> None:
-    key = cl.usage_key(backend)
-    bucket = usage_by_agent.setdefault(key, {})
-    for k, v in (usage or {}).items():
-        if isinstance(v, (int, float)):
-            bucket[k] = bucket.get(k, 0) + v
-
-
-def _ensure_gemini_readonly(cl, cfg, report):
-    """Lazily prepare a read-only GeminiReviewer when a stage needs Gemini in
-    read-only mode (e.g. Gemini as auditor or Gemini as implementer in Phase B/D)
-    even if Gemini was not the plan reviewer."""
-    if cfg.gemini is not None:
-        return cfg.gemini
-    if not cfg.agy_cmd:
-        cfg.agy_cmd = agy_client.resolve_agy_cmd(None, cfg.dry_run)
-    cfg.gemini = cl.GeminiReviewer.create(cfg, cl.gemini_repos(cfg))
-    cfg.gemini.report = report
-    return cfg.gemini
-
-
-def _call_backend_readonly(cl, backend: str, prompt: str, cfg, report,
-                           usage_by_agent: dict, *,
+def _call_backend_readonly(cl, backend: str, prompt: str, cfg, usage_by_agent: dict, *,
                            session: Optional[str] = None,
-                           attach: Optional[Path] = None,
-                           schema_dict: Optional[dict] = None,
-                           schema_name: Optional[str] = None,
-                           cwd: Optional[Path] = None):
-    """Unified read-only call for claude, gemini, or glm."""
+                           prepared: Optional[providers.Prepared] = None,
+                           schema: Optional[dict] = None):
+    """One read-only call of whichever provider holds the role."""
     if cfg.dry_run:
         log(f"DRY-RUN readonly {backend} (resume={'yes' if session else 'no'})")
         return cl.AgentResult(ok=True, text='{"summary":"dry-run"}', session_id="dry-run")
-    if backend == "gemini":
-        g = _ensure_gemini_readonly(cl, cfg, report)
-        schema_path = None
-        if schema_dict is not None:
-            schema_path = g.ws.write_schema(schema_dict)
-            if schema_name:
-                # write_schema uses agy-verdict-schema.json by default; use dedicated name
-                with g.ws.writable():
-                    schema_path = agy_client.write_schema(
-                        g.ws.root / g.ws.OWN_DIR, schema_dict, filename=schema_name)
-        res = g.review(prompt, session, attach, schema=schema_path)
-    elif backend == "claude":
-        body = prompt
-        if attach is not None and attach.is_file():
-            body = (prompt + "\n\n=== ATTACHED DOCUMENT ===\n"
-                    + attach.read_text(encoding="utf-8")
-                    + "\n=== END DOCUMENT ===")
-        res = cl.call_claude(body, cwd=cwd or cfg.repo, cfg=cfg,
-                             session_id=session, permission_mode="plan")
-    else:
-        if not cfg.zcode_cmd:
-            cfg.zcode_cmd = cl.resolve_zcode_cmd(None, cfg.dry_run)
-        res = cl.call_zcode(prompt, cwd=cwd or cfg.repo, cfg=cfg,
-                            attach=attach, session_id=session, mode="plan")
-    _accumulate(usage_by_agent, res.usage, backend, cl)
+    res = cl.backends(cfg).get(backend).read(prompt, session=session, prepared=prepared,
+                                             schema=schema)
+    providers.add_usage(usage_by_agent, res.usage, backend)
     return res
 
 
@@ -217,14 +181,14 @@ def run_review_step(cl, cfg, report) -> int:
     """Single-round stepped review supervised by the Conductor.
 
     - `--end-review`: finalize review early (Conductor judged nitpicking/done),
-      record rationale & nit bullets, clean up Gemini workspace, exit 0.
+      record rationale & nit bullets, clean up the review workspaces, exit 0.
     - `--step` (first call or resume after human decisions): run ONE review
       round and return `EXIT_AWAITING_CONDUCTOR` (7) with `conductor_brief`
       unless consensus / blocked-on-human / cap was reached.
     - `--step --continue-review`: apply the pending round's revision via the
       drafter (resuming its persisted session), then run the next review round.
     """
-    usage_by_agent: dict = {"claude": {}, "zcode": {}, "gemini": {}}
+    usage_by_agent = providers.new_usage()
     report.usage = usage_by_agent
     report.stage = "review"
     if not cfg.dry_run:
@@ -261,19 +225,8 @@ def run_review_step(cl, cfg, report) -> int:
             }
             (cfg.history_dir / "run-summary.json").write_text(
                 json.dumps(summary, indent=2), encoding="utf-8")
-            # Remove any retained Gemini review workspace for this plan (exact same
-            # key formula GeminiReviewer.__init__ uses, plus deregistering worktrees)
-            g_repos = [Path(r).resolve() for r in cl.gemini_repos(cfg)]
-            ws = agy_client.ReviewWorkspace.for_run(
-                [cl._git_identity(r) or str(r) for r in g_repos] + [cfg.plan_path.stem])
-            if ws.root.exists():
-                for r in g_repos:
-                    cand = ws.root / r.name
-                    if cand.exists():
-                        ws.worktrees[r] = cand
-                notes = ws.remove()
-                log("gemini review workspace removed after conductor early end"
-                    + (f" ({'; '.join(notes)})" if notes else ""))
+            # whichever providers kept a checkout for this plan to resume in
+            cl.backends(cfg).cleanup_reviews()
         report.outcome = "conductor-ended"
         report.iterations_used = rounds_done
         report.conductor_brief = {
@@ -303,16 +256,27 @@ def run_review_step(cl, cfg, report) -> int:
                       if (m := re.match(r"plan-v(\d+)\.md$", p.name)))
     vnum = existing[-1] if existing else 0
 
+    prior_state = cl.begin_review(cfg)
     drafter_session: Optional[str] = prior_state.get("drafter_session_id")
+    prior_objections = cl.pending_objections(cfg, prior_state)
     reviewer_session: Optional[str] = None
-    if cfg.strategy == "chained" and not cfg.dry_run:
+    if cfg.strategy == "chained" and not cfg.dry_run and not cfg.reviewer_choice.switched:
         sid, recorded_in = cl.recorded_reviewer_session(
             cfg.history_dir, "review-iter-*.json", cfg.reviewer)
         if sid:
             reviewer_session = sid
             log(f"reviewer chaining: resuming session recorded in {recorded_in}")
 
-    if cfg.continue_review:
+    # A round whose revision is written but whose review never came back (a
+    # usage limit, an interrupt): the plan must not be revised a second time
+    # for the same objections. The review alone is run again.
+    revised_for = (int(prior_state.get("round") or 0)
+                   if prior_state.get("status") == "revised" else 0)
+    if revised_for:
+        log(f"the plan is already revised for round {revised_for}: running the review of "
+            f"round {revised_for + 1}")
+        round_no = revised_for + 1
+    elif cfg.continue_review:
         pending_round = int(prior_state.get("round") or 0)
         pending_objections = prior_state.get("pending_objections") or []
         if pending_round < 1 or not pending_objections:
@@ -335,8 +299,7 @@ def run_review_step(cl, cfg, report) -> int:
                                          for q, a in settled.items()]}, indent=2)
         drafter_chained = cfg.strategy == "chained" or bool(cfg.fork_session_id)
         fork_this = False
-        if (drafter_session is None and drafter_chained
-                and cfg.drafter == "claude" and cfg.fork_session_id):
+        if drafter_session is None and drafter_chained and cfg.fork_session_id:
             fd = cl.decide_fork_vs_fresh(
                 policy=cfg.fork_policy, fork_target=True,
                 explicit=cfg.fork_explicit, transcript=cfg.fork_transcript,
@@ -358,7 +321,7 @@ def run_review_step(cl, cfg, report) -> int:
         if not revised.ok or not revised.text.strip():
             cl.record_failure(revised, "drafter revise failed", cfg, report)
             return cl.EXIT_ERROR
-        _accumulate(usage_by_agent, revised.usage, cfg.drafter, cl)
+        providers.add_usage(usage_by_agent, revised.usage, cfg.drafter)
         new_text = revised.text.strip()
         gate = (cl.check_revision_preserves_content(plan_text, new_text)
                 if not cfg.dry_run else cl.RevisionGate(False))
@@ -369,7 +332,7 @@ def run_review_step(cl, cfg, report) -> int:
             if not revised.ok or not revised.text.strip():
                 cl.record_failure(revised, "drafter revise retry failed", cfg, report)
                 return cl.EXIT_ERROR
-            _accumulate(usage_by_agent, revised.usage, cfg.drafter, cl)
+            providers.add_usage(usage_by_agent, revised.usage, cfg.drafter)
             new_text = revised.text.strip()
             gate = (cl.check_revision_preserves_content(plan_text, new_text)
                     if not cfg.dry_run else cl.RevisionGate(False))
@@ -390,6 +353,9 @@ def run_review_step(cl, cfg, report) -> int:
             cl.write_atomic(cfg.plan_path, plan_text + "\n")
             vnum += 1
             cl.snapshot(cfg.plan_path, cfg.history_dir, f"plan-v{vnum:02d}.md")
+            cl.save_reviewer(cfg, status="revised", round=pending_round,
+                             drafter_session_id=drafter_session,
+                             pending_objections=pending_objections)
         round_no = pending_round + 1
     else:
         if prior_state.get("status") == "blocked-on-human" and prior_state.get("round"):
@@ -400,41 +366,14 @@ def run_review_step(cl, cfg, report) -> int:
     report.iterations_used = round_no
     log(f"stepped review round {round_no}/{cfg.max_iterations}: "
         f"reviewer ({cfg.reviewer}) examining {cfg.plan_path.name}")
-    plan_ref = (cfg.gemini.place(cfg.plan_path)
-                if cfg.reviewer == "gemini" and cfg.gemini is not None else None)
-    review = cl.reviewer(
-        cl.build_review_prompt(cfg.plan_path.name, cfg.review_rules,
-                               cfg.brief_text, settled, doc_ref=plan_ref),
-        cfg, reviewer_session if cfg.strategy == "chained" else None)
-    if not review.ok:
-        cl.record_failure(review, "reviewer call failed", cfg, report)
+    answer = cl.ask_reviewer(cfg, report, usage_by_agent, settled=settled,
+                             session=reviewer_session, label=f"round {round_no}",
+                             prior_objections=prior_objections)
+    review, verdict = answer.result, answer.verdict
+    if verdict is None:
+        cl.record_failure(review, answer.failed, cfg, report)
         return cl.EXIT_ERROR
-    _accumulate(usage_by_agent, review.usage, cfg.reviewer, cl)
-    if cfg.reviewer == "glm":
-        cl.note_reviewer_model(report, review.session_id)
-    elif cfg.reviewer == "claude" and review.model:
-        report.agent_models["reviewer"] = f"claude (model: {review.model})"
-    if cfg.strategy == "chained" and review.session_id:
-        reviewer_session = review.session_id
-
-    verdict = cl.parse_verdict(review.text)
-    for attempt in range(1, cfg.review_parse_retries + 1):
-        if verdict.raw_ok:
-            break
-        retry_prompt = cl.build_review_prompt(
-            cfg.plan_path.name, cfg.review_rules, cfg.brief_text, settled,
-            doc_ref=plan_ref) + (
-            "\n\nIMPORTANT: your PREVIOUS reply was not valid JSON. Respond "
-            "with ONLY the raw JSON object.")
-        review = cl.reviewer(retry_prompt, cfg,
-                             reviewer_session if cfg.strategy == "chained" else None)
-        if not review.ok:
-            cl.record_failure(review, "reviewer retry failed", cfg, report)
-            return cl.EXIT_ERROR
-        _accumulate(usage_by_agent, review.usage, cfg.reviewer, cl)
-        if cfg.strategy == "chained" and review.session_id:
-            reviewer_session = review.session_id
-        verdict = cl.parse_verdict(review.text)
+    reviewer_session = answer.session
 
     iter_record = {
         "verdict": verdict.approve, "raw_ok": verdict.raw_ok,
@@ -459,7 +398,7 @@ def run_review_step(cl, cfg, report) -> int:
     base_state = {
         "plan": str(cfg.plan_path),
         "drafter": cfg.drafter,
-        "reviewer": cfg.reviewer,
+        **cl.reviewer_state(cfg),
         "round": round_no,
         "drafter_session_id": drafter_session,
         "reviewer_session_id": reviewer_session,
@@ -475,7 +414,8 @@ def run_review_step(cl, cfg, report) -> int:
                     json.dumps([{**q, "answer": ""} for q in fresh],
                                indent=2, ensure_ascii=False), encoding="utf-8")
                 pipeline_roles.save_review_state(
-                    cfg.history_dir, {**base_state, "status": "blocked-on-human"})
+                    cfg.history_dir, {**base_state, "status": "blocked-on-human",
+                                      "pending_objections": verdict.blocking + verdict.minor})
             report.open_questions_file = str(oq_path)
             report.outcome = "blocked-on-human"
             report.open_questions = fresh
@@ -526,7 +466,8 @@ def run_review_step(cl, cfg, report) -> int:
     if round_no >= cfg.max_iterations:
         if not cfg.dry_run:
             pipeline_roles.save_review_state(
-                cfg.history_dir, {**base_state, "status": "no-consensus"})
+                cfg.history_dir, {**base_state, "status": "no-consensus",
+                                  "pending_objections": verdict.blocking + verdict.minor})
         report.outcome = "no-consensus"
         log(f"NO CONSENSUS after {round_no} round(s)")
         return cl.EXIT_NO_CONSENSUS
@@ -545,7 +486,7 @@ def run_review_step(cl, cfg, report) -> int:
 
 
 # --------------------------------------------------------------------------
-# Stage 2: Role-routed implementation (claude | glm | gemini)
+# Stage 2: Role-routed implementation
 # --------------------------------------------------------------------------
 
 def _resolve_stage_targets(cl, cfg) -> list:
@@ -561,143 +502,218 @@ def _resolve_stage_targets(cl, cfg) -> list:
     return cl.resolve_implement_targets(cfg, verdict)
 
 
-def _gemini_implement(cl, cfg, report, targets: list, usage_by_agent: dict) -> int:
-    """Run Gemini (`agy -p`) as an isolated-worktree implementer with the
-    write-scoped PreToolUse guard (no --dangerously-skip-permissions)."""
-    if not cfg.agy_cmd:
-        cfg.agy_cmd = agy_client.resolve_agy_cmd(None, cfg.dry_run)
+def _run_isolated_edit(cl, cfg, report, p, prompt: str, ws, worktrees: dict, *, kind: str,
+                       session: Optional[str] = None, timeout: Optional[int] = None):
+    """An edit pass in a workspace of checkouts, with the owner's side proven
+    untouched: the provider's sandbox or guard is asserted, never only trusted."""
+    owners = list(worktrees)
+    before = workspaces.owner_snapshot(owners, ignore=[cfg.history_dir])
+    pointers = ws.git_pointers()
+    res = p.edit(prompt, worktrees=worktrees, workspace=ws, session=session, timeout=timeout,
+                 kind=kind, report=report)
+    moved = workspaces.ReviewWorkspace.changed(
+        {"owner": before},
+        {"owner": workspaces.owner_snapshot(owners, ignore=[cfg.history_dir])})
+    if moved:
+        res.ok, res.rate_limited = False, False
+        res.stderr = (f"{p.label} modified the owner's checkout directly: "
+                      + "; ".join(moved[:6]))
+    elif ws.git_pointers() != pointers:
+        res.ok, res.rate_limited = False, False
+        res.stderr = (f"{p.label} changed the .git file of its worktree: nothing it wrote is "
+                      "used, and no git command is run there")
+    return res
+
+
+def seed_working_trees(cl, cfg, repos: list) -> dict:
+    """{resolved repo: its uncommitted state as a diff}, untracked files included."""
+    seeds = {}
+    for r in repos:
+        r = Path(r).resolve()
+        excludes = cl.artifact_excludes(r, cfg.plan_path)
+        cl.git_run(r, "add", "-N", "--", *(["."] + excludes))
+        seeds[r] = cl.git_run(r, "diff", "--binary", "HEAD", "--", *(["."] + excludes)).stdout
+    return seeds
+
+
+def edit_workspace(p, prefix: str, key_parts: list):
+    """The WriteWorkspace a provider edits in. One that works directly in the
+    directory it is given gets a plain one."""
+    return (p.write_workspace(prefix, key_parts) if p.isolated
+            else workspaces.WriteWorkspace.for_run(prefix, key_parts))
+
+
+def fix_in_isolation(cl, cfg, report, p, prompt: str, repos: list, *,
+                     session: Optional[str], timeout: Optional[int]):
+    """The --verify fixer for a drafter that cannot edit the user's checkout
+    in place: it edits a copy seeded with the working tree, and exactly what
+    it changed is applied back, uncommitted. The next verify round reviews
+    the result; nothing is committed on the strength of this pass."""
+    ws = edit_workspace(p, "verify-fix", [str(cfg.plan_path),
+                                          *(str(Path(r).resolve()) for r in repos)])
+    try:
+        for note in ws.ensure(repos, reset=True, seed_diffs=seed_working_trees(cl, cfg, repos)):
+            log(f"verify fix workspace: {note}")
+        dirs = "\n".join(f"- {wt.name}/" for wt in ws.worktrees.values())
+        if p.isolated:
+            prompt += ("\n\nWorkspace: the working tree(s) to fix are these directories; edit "
+                       f"files only inside them:\n{dirs}\n")
+        res = _run_isolated_edit(cl, cfg, report, p, prompt, ws, dict(ws.worktrees),
+                                 kind="verify-fix", session=session, timeout=timeout)
+        if res.ok:
+            for d in ws.collect_diffs():
+                _apply_patch_to_repo(cl, d["repo"], d["diff"], check_overlap=False)
+        return res
+    finally:
+        ws.remove()
+
+
+def _isolated_implement(cl, cfg, report, targets: list, usage_by_agent: dict, p) -> int:
+    """Implement in detached worktrees; the owner's checkout changes only on
+    --apply-impl or after a verified audit."""
     prior_impl = pipeline_roles.load_impl_state(cfg.history_dir) or {}
-    resuming = (prior_impl.get("implementer") == "gemini"
+    resuming = (prior_impl.get("implementer") == p.name
                 and prior_impl.get("outcome") not in (None, "done")
                 and bool(prior_impl.get("session_id")))
-
-    if cfg.dry_run:
-        log(f"DRY-RUN gemini implement in isolated worktree(s) for "
-            f"{', '.join(t.name for t in targets)}")
-        report.outcome = "implement-done"
-        report.implement_attempted = True
-        report.repos_touched = [str(t) for t in targets]
-        return cl.EXIT_CONSENSUS
-
-    env = agy_client.check_cli(cfg.agy_cmd, cfg.gemini_model, cfg.gemini_effort)
-    if env.failures:
-        report.outcome = "error"
-        report.error = "; ".join(env.failures)
-        log(f"ERROR {report.error}")
-        return cl.EXIT_ERROR
-    for w in env.warnings:
-        report.warnings.append(w)
-
-    ws = agy_client.WriteWorkspace.for_run(
-        "impl", [str(cfg.plan_path), *(str(Path(t).resolve()) for t in targets)])
-    notes = ws.ensure(targets, reset=not resuming)
-    for n in notes:
-        log(f"gemini implement: {n}")
-    guard_cmd = ws.write_guard(cfg.history_dir / "agy-impl-tool-calls.log")
-    env = agy_client.check_workspace(
-        env, cfg.agy_cmd, cwd=ws.root, guard_cmd=guard_cmd,
-        strict=False, hook_name=agy_client.GUARD_WRITE_HOOK_NAME)
-    for w in env.warnings:
-        if w not in report.warnings:
-            report.warnings.append(w)
-    if env.failures:
-        report.outcome = "error"
-        report.error = "; ".join(env.failures)
-        log(f"ERROR {report.error}")
-        return cl.EXIT_ERROR
-
+    ws = p.write_workspace("impl", [str(cfg.plan_path),
+                                    *(str(Path(t).resolve()) for t in targets)])
+    for n in ws.ensure(targets, reset=not resuming):
+        log(f"{p.name} implement: {n}")
     plan_ref = ws.place(cfg.plan_path)
     repo_lines = "\n".join(f"- {wt.name}/ (for repo {Path(r).name})"
                            for r, wt in ws.worktrees.items())
     prompt = (
-        "COUNTERSIGN IMPLEMENTATION (Gemini implementer).\n"
+        f"COUNTERSIGN IMPLEMENTATION ({p.label} implementer).\n"
         f"The agreed plan is in {plan_ref} in this workspace: read it completely "
         "and implement it inside the repository worktree(s) listed below.\n\n"
         f"Target worktree directories:\n{repo_lines}\n\n"
         "Rules:\n"
         "- Edit ONLY files inside the target worktree directories above.\n"
-        "- Do NOT touch .git/, .agents/, .gemini/, countersign/, or secret/.env files.\n"
+        "- Do NOT touch .git/, .agents/, .gemini/, .codex/, countersign/, or secret/.env files.\n"
+        "- Do NOT run git commit, git push, or branch operations.\n"
         "- Follow the plan accurately; if a small detail is unspecified, choose the "
         "simplest clean option and note it in your final summary.\n"
         "- Reply with a concise summary listing every changed file, key decisions, "
         "and any tests added or updated.\n"
     )
-    snap_helper = agy_client.ReviewWorkspace(ws.root)
-    before_owner = snap_helper.snapshot(targets, ignore=[cfg.history_dir])
-    quota_before = agy_client.read_quota(cfg.agy_cmd, ws.root)
-
-    res = agy_client.call_agy(
-        prompt, cmd=cfg.agy_cmd, cwd=ws.root, model=env.model.slug,
-        schema_path=None,
-        conversation_id=prior_impl.get("session_id") if resuming else None,
-        timeout=cfg.timeout, mode="accept-edits",
-    )
-    after_owner = snap_helper.snapshot(targets, ignore=[cfg.history_dir])
-    owner_diff = snap_helper.changed(
-        {"owner": before_owner["owner"]}, {"owner": after_owner["owner"]})
-    quota_after = agy_client.read_quota(cfg.agy_cmd, ws.root)
-    spent_by_window = agy_client.quota_spent_by_window(quota_before, quota_after)
-    _accumulate(usage_by_agent, res.usage, "gemini", cl)
-    report.gemini = {
-        "model": res.model or env.model.slug,
-        "workspace": str(ws.root),
-        "tool_calls": len(res.tool_calls),
-        "tool_denials": list(res.tool_denials),
-        "quota_spent": dict(spent_by_window),
-    }
+    report.implement_attempted = True
+    res = _run_isolated_edit(cl, cfg, report, p, prompt, ws, dict(ws.worktrees), kind="impl",
+                             session=prior_impl.get("session_id") if resuming else None)
+    providers.add_usage(usage_by_agent, res.usage, p.name)
+    p.note_model(report, res, "implementer")
     if res.model:
-        report.agent_models["implementer"] = f"agy {res.model}"
-    if owner_diff:
-        report.outcome = "error"
-        report.error = ("Gemini implementer modified the owner's checkout directly: "
-                        + "; ".join(owner_diff[:6]))
-        log(f"ERROR {report.error}")
-        return cl.EXIT_ERROR
+        report.agent_models.setdefault("implementer", f"{p.name} {res.model}")
 
-    rev_state = pipeline_roles.load_review_state(cfg.history_dir) or {}
-    repos_meta = [
-        {"repo": str(Path(r).resolve()), "branch": cl._git_branch(Path(r)),
-         "worktree": str(wt), "base": ws.bases[r]}
-        for r, wt in ws.worktrees.items()
-    ]
     checks_out = _run_worktree_checks(cfg.checks, ws.worktrees, cfg.timeout) if res.ok else []
-    impl_outcome = "done" if res.ok else ("rate-limited" if res.rate_limited else "error")
     pipeline_roles.save_impl_state(cfg.history_dir, {
-        "implementer": "gemini",
+        "implementer": p.name,
         "drafter": cfg.drafter,
-        "plan_reviewer": rev_state.get("reviewer") or cfg.reviewer,
-        "model_served": res.model or env.model.slug,
+        "plan_reviewer": _plan_reviewer(cfg),
+        "model_served": res.model,
         "session_id": res.session_id,
         "mode": "worktree",
         "workspace_root": str(ws.root),
-        "repos": repos_meta,
+        "repos": [
+            {"repo": str(Path(r).resolve()), "branch": cl._git_branch(Path(r)),
+             "worktree": str(wt), "base": ws.bases[r]}
+            for r, wt in ws.worktrees.items()
+        ],
         "checks": checks_out,
         "plan_sha256": report.plan_sha256,
         "reply_summary": (res.text or "")[:2000],
-        "outcome": impl_outcome,
+        "outcome": "done" if res.ok else ("rate-limited" if res.rate_limited else "error"),
     })
-    report.implement_attempted = True
     report.repos_touched = [str(Path(r).resolve()) for r in targets]
     if not res.ok:
-        report.outcome = "rate-limited" if res.rate_limited else "error"
-        report.error = res.stderr or f"Gemini implementer failed ({res.failure})"
-        log(f"ERROR {report.error}")
+        cl.record_failure(res, f"{p.label} implementer failed", cfg, report)
         return cl.EXIT_ERROR
-    report.outcome = "implement-done"
-    log(f"gemini implement done in isolated worktree(s) under {ws.root}; "
+    log(f"{p.name} implement done in isolated worktree(s) under {ws.root}; "
         "caller checkout untouched (run --apply-impl or --stage audit)")
+    return cl.EXIT_CONSENSUS
+
+
+def _plan_reviewer(cfg) -> Optional[str]:
+    state = pipeline_roles.load_review_state(cfg.history_dir) or {}
+    return state.get("reviewer") or cfg.reviewer or None
+
+
+def implement_targets(cl, cfg, report, targets: list, usage_by_agent: dict) -> int:
+    """The implementation pass, for --stage implement and for a review with
+    --implement. Branch-guarded: every branch is checked before anything runs."""
+    p = cl.backends(cfg).get(cfg.implementer)
+    names = ", ".join(t.name for t in targets)
+    report.repos_touched = [str(Path(r).resolve()) for r in targets]
+    if cfg.dry_run:
+        log(f"DRY-RUN {p.name} implement for {names}")
+        report.implement_attempted = True
+        report.outcome = "implement-done"
+        return cl.EXIT_CONSENSUS
+    if _guard_branches(cl, targets, report, "implement"):
+        return cl.EXIT_BLOCKED_ON_BRANCH
+
+    if p.isolated:
+        rc = _isolated_implement(cl, cfg, report, targets, usage_by_agent, p)
+        if rc != cl.EXIT_CONSENSUS:
+            return rc
+    elif p.delegated:
+        p.resolve()
+        log(f"implement pass: {p.label} works in delegate worktrees; the caller's tree "
+            "stays untouched until the diff is applied")
+        report.implement_attempted = True
+        if cl.delegate_implement(cfg, report, targets) != "ok":
+            return cl.EXIT_ERROR
+        drun = cl.load_delegate_run(cfg.history_dir) or {}
+        pipeline_roles.save_impl_state(cfg.history_dir, {
+            "implementer": p.name,
+            "drafter": cfg.drafter,
+            "plan_reviewer": _plan_reviewer(cfg),
+            "model_served": drun.get("model_served"),
+            "session_id": drun.get("run_id"),
+            "delegate_run_id": drun.get("run_id"),
+            "mode": "worktree",
+            "repos": drun.get("repos") or [],
+            "plan_sha256": report.plan_sha256,
+            "outcome": "done",
+        })
+    else:
+        last = None
+        for repo in targets:
+            log(f"implement pass: {p.name} is editing {repo} on branch "
+                f"'{cl._git_branch(repo)}' (changes stay UNCOMMITTED)")
+            report.implement_attempted = True
+            impl = p.edit(cl.build_implement_prompt(cfg.plan_path, repo, targets),
+                          worktrees={repo: repo}, report=report)
+            providers.add_usage(usage_by_agent, impl.usage, p.name)
+            if not impl.ok:
+                cl.record_failure(impl, f"implement pass failed for {repo}", cfg, report)
+                return cl.EXIT_ERROR
+            last = impl if impl.session_id else last
+        pipeline_roles.save_impl_state(cfg.history_dir, {
+            "implementer": p.name,
+            "drafter": cfg.drafter,
+            "plan_reviewer": _plan_reviewer(cfg),
+            "model_served": last.model if last else None,
+            "session_id": last.session_id if last else None,
+            "mode": "working-tree",
+            "repos": [{"repo": str(Path(r).resolve()), "branch": cl._git_branch(Path(r)),
+                       "worktree": None, "base": None} for r in targets],
+            "plan_sha256": report.plan_sha256,
+            "outcome": "done",
+        })
+        log(f"{p.name} implement finished (changes stay uncommitted; request an audit when "
+            "ready)")
+    report.outcome = "implement-done"
     return cl.EXIT_CONSENSUS
 
 
 def run_implement_stage(cl, cfg, report) -> int:
     """Opt-in Stage 2: implement the plan (or record/apply an implementation)."""
-    usage_by_agent: dict = {"claude": {}, "zcode": {}, "gemini": {}}
+    usage_by_agent = providers.new_usage()
     report.usage = usage_by_agent
     report.stage = "implement"
     if not cfg.dry_run:
         cfg.history_dir.mkdir(parents=True, exist_ok=True)
 
-    rev_state = pipeline_roles.load_review_state(cfg.history_dir) or {}
     targets = _resolve_stage_targets(cl, cfg)
 
     if cfg.record_implement:
@@ -710,9 +726,11 @@ def run_implement_stage(cl, cfg, report) -> int:
             pipeline_roles.save_impl_state(cfg.history_dir, {
                 "implementer": cfg.implementer,
                 "drafter": cfg.drafter,
-                "plan_reviewer": rev_state.get("reviewer") or cfg.reviewer,
+                "plan_reviewer": _plan_reviewer(cfg),
                 "model_served": None,
-                "session_id": cfg.fork_session_id,
+                # the host's own chat, when the host is who implemented
+                "session_id": (cfg.fork_session_id if cfg.implementer == cfg.drafter
+                               else None),
                 "mode": "working-tree",
                 "repos": repos_meta,
                 "plan_sha256": report.plan_sha256,
@@ -733,7 +751,7 @@ def run_implement_stage(cl, cfg, report) -> int:
         owner_repos = [Path(r["repo"]) for r in impl_state.get("repos") or []]
         if _guard_branches(cl, owner_repos, report, "apply"):
             return cl.EXIT_BLOCKED_ON_BRANCH
-        if impl_state.get("implementer") == "glm":
+        if providers.adapter(impl_state.get("implementer")).delegated:
             applied = cl.delegate_apply_all(cfg, report)
             if applied is None:
                 return cl.EXIT_ERROR
@@ -753,70 +771,7 @@ def run_implement_stage(cl, cfg, report) -> int:
         log(f"applied isolated-worktree implementation uncommitted to {len(report.repos_touched)} repo(s)")
         return cl.EXIT_CONSENSUS
 
-    # Actual implementation run
-    if not cfg.dry_run and _guard_branches(cl, targets, report, "implement"):
-        return cl.EXIT_BLOCKED_ON_BRANCH
-
-    if cfg.implementer == "gemini":
-        return _gemini_implement(cl, cfg, report, targets, usage_by_agent)
-
-    if cfg.implementer == "glm":
-        report.implement_attempted = True
-        if cfg.dry_run:
-            log(f"DRY-RUN glm delegate implement for {', '.join(t.name for t in targets)}")
-            report.outcome = "implement-done"
-            return cl.EXIT_CONSENSUS
-        how = cl.delegate_implement(cfg, report, targets)
-        if how != "ok":
-            return cl.EXIT_ERROR
-        drun = cl.load_delegate_run(cfg.history_dir) or {}
-        pipeline_roles.save_impl_state(cfg.history_dir, {
-            "implementer": "glm",
-            "drafter": cfg.drafter,
-            "plan_reviewer": rev_state.get("reviewer") or cfg.reviewer,
-            "model_served": drun.get("model_served"),
-            "session_id": drun.get("run_id"),
-            "delegate_run_id": drun.get("run_id"),
-            "mode": "worktree",
-            "repos": drun.get("repos") or [],
-            "plan_sha256": report.plan_sha256,
-            "outcome": "done",
-        })
-        report.outcome = "implement-done"
-        return cl.EXIT_CONSENSUS
-
-    # Default: Claude Code headless implementation
-    last_sid = None
-    for target_repo in targets:
-        report.implement_attempted = True
-        if cfg.dry_run:
-            log(f"DRY-RUN claude implement for {target_repo}")
-            continue
-        impl = cl.call_claude(
-            cl.build_implement_prompt(cfg.plan_path, target_repo, targets),
-            cwd=target_repo, cfg=cfg, session_id=None, permission_mode="acceptEdits")
-        _accumulate(usage_by_agent, impl.usage, "claude", cl)
-        if not impl.ok:
-            cl.record_failure(impl, f"implement pass failed for {target_repo}", cfg, report)
-            return cl.EXIT_ERROR
-        last_sid = impl.session_id or last_sid
-    if not cfg.dry_run:
-        pipeline_roles.save_impl_state(cfg.history_dir, {
-            "implementer": "claude",
-            "drafter": cfg.drafter,
-            "plan_reviewer": rev_state.get("reviewer") or cfg.reviewer,
-            "model_served": report.agent_models.get("claude"),
-            "session_id": last_sid,
-            "mode": "working-tree",
-            "repos": [{"repo": str(Path(r).resolve()), "branch": cl._git_branch(Path(r)),
-                       "worktree": None, "base": None} for r in targets],
-            "plan_sha256": report.plan_sha256,
-            "outcome": "done",
-        })
-    report.repos_touched = [str(Path(r).resolve()) for r in targets]
-    report.outcome = "implement-done"
-    log("claude implement finished (changes stay uncommitted; request audit when ready)")
-    return cl.EXIT_CONSENSUS
+    return implement_targets(cl, cfg, report, targets, usage_by_agent)
 
 
 # --------------------------------------------------------------------------
@@ -844,86 +799,130 @@ def _collect_audit_diffs(cl, cfg, repos: list, impl_state: Optional[dict]) -> tu
 
 def _auditor_apply_fix_in_worktree(cl, cfg, report, auditor: str, fix_plan: dict,
                                    intent_text: str, worktrees_by_repo: dict,
-                                   ws: Optional[agy_client.WriteWorkspace],
-                                   usage_by_agent: dict) -> tuple[bool, str]:
+                                   ws, usage_by_agent: dict) -> tuple[bool, str]:
     """Run the Auditor in edit mode inside the isolated/snapshotted worktree(s)."""
-    prompt = pipeline_roles.build_auditor_fix_prompt(intent_text, fix_plan)
     if cfg.dry_run:
         log(f"DRY-RUN auditor ({auditor}) applying agreed fix")
         return True, "dry-run auditor fix"
-
-    if auditor == "gemini":
-        if ws is None:
-            raise OrchestratorError("Gemini auditor fix requires an isolated WriteWorkspace")
-        if not cfg.agy_cmd:
-            cfg.agy_cmd = agy_client.resolve_agy_cmd(None, cfg.dry_run)
-        env = agy_client.check_cli(cfg.agy_cmd, cfg.gemini_model, cfg.gemini_effort)
-        if env.failures:
-            report.error = "; ".join(env.failures)
-            return False, report.error
-        guard_cmd = ws.write_guard(cfg.history_dir / "agy-audit-fix-tool-calls.log")
-        env = agy_client.check_workspace(
-            env, cfg.agy_cmd, cwd=ws.root, guard_cmd=guard_cmd,
-            strict=False, hook_name=agy_client.GUARD_WRITE_HOOK_NAME)
-        if env.failures:
-            report.error = "; ".join(env.failures)
-            return False, report.error
-        owner_repos = list(worktrees_by_repo.keys())
-        snap_helper = agy_client.ReviewWorkspace(ws.root)
-        before_owner = snap_helper.snapshot(owner_repos, ignore=[cfg.history_dir])
+    p = cl.backends(cfg).get(auditor)
+    if p.isolated:
         plan_ref = ws.place(cfg.plan_path)
         fix_ref = ws.write_text("agreed-fix-plan.json", json.dumps(fix_plan, indent=2))
         repo_lines = "\n".join(f"- {Path(wt).name}/" for wt in worktrees_by_repo.values())
-        agy_prompt = (
+        res = _run_isolated_edit(
+            cl, cfg, report, p,
             "COUNTERSIGN AUDIT - PHASE C (AUDITOR APPLIES AGREED FIX).\n"
             f"The agreed plan is at {plan_ref} and the consensus fix plan is at {fix_ref}.\n"
             f"Target worktree directories:\n{repo_lines}\n\n"
             "Apply ONLY the agreed_fixes in the consensus fix plan to the target worktree "
-            "directories. Do NOT touch .git/, .agents/, .gemini/, countersign/, or .env files. "
-            "Reply with a short summary of every file edited and how each fix ID was resolved."
-        )
-        res = agy_client.call_agy(
-            agy_prompt, cmd=cfg.agy_cmd, cwd=ws.root, model=env.model.slug,
-            schema_path=None, conversation_id=None,
-            timeout=cfg.timeout, mode="accept-edits",
-        )
-        after_owner = snap_helper.snapshot(owner_repos, ignore=[cfg.history_dir])
-        owner_diff = snap_helper.changed(
-            {"owner": before_owner["owner"]}, {"owner": after_owner["owner"]})
-        _accumulate(usage_by_agent, res.usage, "gemini", cl)
-        if owner_diff:
-            report.error = "Gemini auditor modified owner checkout directly: " + "; ".join(owner_diff[:6])
-            return False, report.error
-        if not res.ok:
-            report.outcome = "rate-limited" if res.rate_limited else "error"
-            report.error = res.stderr or f"Gemini auditor fix failed ({res.failure})"
-            return False, report.error
-        return True, (res.text or "").strip()[:2000]
+            "directories. Do NOT touch .git/, .agents/, .gemini/, .codex/, countersign/, or .env "
+            "files, and do NOT run git commit, git push, or branch operations. "
+            "Reply with a short summary of every file edited and how each fix ID was resolved.",
+            ws, worktrees_by_repo, kind="audit-fix")
+    else:
+        res = p.edit(pipeline_roles.build_auditor_fix_prompt(intent_text, fix_plan),
+                     worktrees=worktrees_by_repo, workspace=ws, report=report)
+    providers.add_usage(usage_by_agent, res.usage, auditor)
+    if not res.ok:
+        cl.record_failure(res, f"{auditor} auditor fix failed", cfg, report)
+        return False, report.error or res.stderr
+    return True, res.text.strip()[:2000]
 
-    if auditor == "claude":
-        summaries = []
-        for repo, wt in worktrees_by_repo.items():
-            res = cl.call_claude(prompt, cwd=Path(wt), cfg=cfg,
-                                 session_id=None, permission_mode="acceptEdits")
-            _accumulate(usage_by_agent, res.usage, "claude", cl)
-            if not res.ok:
-                cl.record_failure(res, f"claude auditor fix failed for {Path(repo).name}", cfg, report)
-                return False, report.error or res.stderr
-            summaries.append(res.text.strip()[:1000])
-        return True, "\n".join(summaries)
 
-    # GLM auditor fix
-    if not cfg.zcode_cmd:
-        cfg.zcode_cmd = cl.resolve_zcode_cmd(None, cfg.dry_run)
-    summaries = []
-    for repo, wt in worktrees_by_repo.items():
-        res = cl.call_zcode(prompt, cwd=Path(wt), cfg=cfg, mode="yolo")
-        _accumulate(usage_by_agent, res.usage, "glm", cl)
+def _drop_impl_workspace(cl, cfg, report, impl_state: dict) -> None:
+    """The implementer's worktrees, once their work is committed."""
+    if providers.adapter(impl_state.get("implementer")).delegated:
+        cl.delegate_clean_all(cfg, report)
+    elif impl_state.get("workspace_root") and Path(impl_state["workspace_root"]).exists():
+        ws = workspaces.WriteWorkspace(Path(impl_state["workspace_root"]))
+        ws.worktrees = {Path(r["repo"]).resolve(): Path(r["worktree"])
+                        for r in impl_state.get("repos") or []}
+        ws.remove()
+
+
+def _drop_fix_workspace(root: Optional[str]) -> None:
+    if root and Path(root).exists():
+        workspaces.WriteWorkspace(Path(root)).load().remove()
+
+
+def _ask_json(cl, cfg, backend: str, prompt: str, usage_by_agent: dict, *, parse,
+              session: Optional[str], prepared=None, schema: Optional[dict] = None,
+              retries: int = 1) -> tuple:
+    """(result, parsed reply or None, session). An unparseable reply is asked
+    for again; a failed call comes back at once."""
+    chained = cfg.strategy == "chained"
+    for attempt in range(retries + 1):
+        res = _call_backend_readonly(
+            cl, backend, prompt + (cl.JSON_ONLY_NOTE if attempt else ""), cfg, usage_by_agent,
+            session=session if chained else None, prepared=prepared, schema=schema)
         if not res.ok:
-            cl.record_failure(res, f"glm auditor fix failed for {Path(repo).name}", cfg, report)
-            return False, report.error or res.stderr
-        summaries.append(res.text.strip()[:1000])
-    return True, "\n".join(summaries)
+            return res, None, session
+        if chained and res.session_id:
+            session = res.session_id
+        ok, parsed = parse(res.text)
+        if ok:
+            return res, parsed, session
+        log(f"audit: {backend}'s reply was not valid JSON")
+    return res, None, session
+
+
+def _parse_verdict(cl):
+    def parse(text):
+        verdict = cl.parse_verdict(text)
+        return verdict.raw_ok, verdict
+    return parse
+
+
+def _ask_human(cfg, report, questions: list, settled: dict) -> bool:
+    """True when the audit has to wait for answers only the user can give."""
+    fresh = [q for q in questions or [] if q["question"] not in settled]
+    if not fresh:
+        return False
+    oq_path = cfg.history_dir / "open-questions.json"
+    if not cfg.dry_run:
+        oq_path.write_text(json.dumps([{**q, "answer": ""} for q in fresh],
+                                      indent=2, ensure_ascii=False), encoding="utf-8")
+    report.open_questions_file = str(oq_path)
+    report.open_questions = fresh
+    report.outcome = "blocked-on-human"
+    return True
+
+
+def _land(cl, cfg, report, impl_state: dict, repos: list, intent_text: str, minors: list, *,
+          is_worktree_mode: bool, fix_patches: Optional[dict] = None) -> int:
+    """Put the audited work into the owner's checkouts, and commit it unless
+    --no-commit. Worktree mode brings the whole implementation; otherwise it
+    is there already and only the auditor's fix is applied."""
+    if cfg.dry_run:
+        return cl.EXIT_CONSENSUS
+    applied_paths = None
+    if is_worktree_mode:
+        owner_repos = [Path(r["repo"]) for r in impl_state.get("repos") or []]
+        if _guard_branches(cl, owner_repos, report, "commit"):
+            return cl.EXIT_BLOCKED_ON_BRANCH
+        if providers.adapter(impl_state.get("implementer")).delegated:
+            applied_paths = cl.delegate_apply_all(cfg, report)
+            if applied_paths is None:
+                return cl.EXIT_ERROR
+        else:
+            diffs, _ = _collect_audit_diffs(cl, cfg, repos, impl_state)
+            applied_paths = {Path(d["repo"]).resolve(): _apply_patch_to_repo(cl, d["repo"], d["diff"])
+                             for d in diffs if d["diff"].strip()}
+    elif fix_patches:
+        todo = {Path(r): text for r, text in fix_patches.items() if text.strip()}
+        if _guard_branches(cl, list(todo), report, "commit"):
+            return cl.EXIT_BLOCKED_ON_BRANCH
+        for repo, text in todo.items():
+            # No overlap check: the patch was made directly on top of the
+            # owner's uncommitted working-tree state
+            _apply_patch_to_repo(cl, repo, text, check_overlap=False)
+    if cfg.no_commit:
+        return cl.EXIT_CONSENSUS
+    rc = _commit_touched_repos(cl, cfg, report, repos, intent_text, minors,
+                               applied_paths=applied_paths)
+    if rc == cl.EXIT_CONSENSUS and is_worktree_mode:
+        _drop_impl_workspace(cl, cfg, report, impl_state)
+    return rc
 
 
 def run_audit_stage(cl, cfg, report) -> int:
@@ -936,7 +935,7 @@ def run_audit_stage(cl, cfg, report) -> int:
       D (verify-fix) : Implementer checks patch (read-only) -> agrees & records lessons,
                        then verified diff is applied and auto-committed (unless --no-commit).
     """
-    usage_by_agent: dict = {"claude": {}, "zcode": {}, "gemini": {}}
+    usage_by_agent = providers.new_usage()
     report.usage = usage_by_agent
     report.verify_mode = True
     report.stage = "audit"
@@ -944,7 +943,6 @@ def run_audit_stage(cl, cfg, report) -> int:
         cfg.history_dir.mkdir(parents=True, exist_ok=True)
 
     impl_state = pipeline_roles.load_impl_state(cfg.history_dir)
-    rev_state = pipeline_roles.load_review_state(cfg.history_dir) or {}
     audit_state = pipeline_roles.load_audit_state(cfg.history_dir) or {}
 
     implementer = cfg.implementer
@@ -982,13 +980,34 @@ def run_audit_stage(cl, cfg, report) -> int:
 
     target_phase = cfg.audit_phase  # None -> auto-progress A->B->C->D
     current_phase = audit_state.get("phase") or ""
-    auditor_session: Optional[str] = audit_state.get("auditor_session_id")
-    impl_session: Optional[str] = (
-        audit_state.get("implementer_session_id")
-        or (impl_state.get("session_id") if impl_state else None)
-    )
     audit_round = int(audit_state.get("round") or 1)
+    if current_phase in selection.AUDIT_DONE:
+        # that audit is over: this one is new, and keeps the old one's records
+        audit_state, current_phase, audit_round = {}, "", audit_round + 1
+    choice = cfg.auditor_choice
+    # A session means something only to the provider that made it
+    auditor_session: Optional[str] = (
+        audit_state.get("auditor_session_id")
+        if audit_state.get("auditor") == auditor and not (choice and choice.switched) else None)
+    impl_session: Optional[str] = None
+    if cl.backends(cfg).get(implementer).resumes_implement_session:
+        for state, key in ((audit_state, "implementer_session_id"), (impl_state or {}, "session_id")):
+            if state.get("implementer") == implementer and state.get(key):
+                impl_session = state[key]
+                break
     minors_total: list = list(audit_state.get("minors") or [])
+
+    def save_state(**fields) -> None:
+        audit_state.update({
+            "implementer": implementer, "auditor": auditor, "round": audit_round,
+            "auditor_session_id": auditor_session, "implementer_session_id": impl_session,
+            **fields})
+        if choice is not None:
+            audit_state.update(auditor_source=choice.source, auditor_pinned=choice.pinned,
+                               exhausted_auditors=list(choice.exhausted),
+                               auditor_history=list(choice.history))
+        if not cfg.dry_run:
+            pipeline_roles.save_audit_state(cfg.history_dir, audit_state)
 
     # Determine starting phase
     if target_phase:
@@ -1019,53 +1038,52 @@ def run_audit_stage(cl, cfg, report) -> int:
         if not cfg.dry_run:
             cl.write_atomic(diff_patch_path, combined + "\n")
 
-        intent_ref = None
-        diff_ref = None
-        if auditor == "gemini" and not cfg.dry_run:
-            g = _ensure_gemini_readonly(cl, cfg, report)
-            intent_ref = g.place(cfg.plan_path)
-            diff_ref = g.place(diff_patch_path)
-        prompt = cl.build_verify_review_prompt(
-            cfg.plan_path.name, intent_text, cfg.review_rules, settled, [],
-            doc_ref=intent_ref)
-        if diff_ref:
-            prompt += f"\n\nThe git diff under review is the file {diff_ref} in this workspace: read all of it before reviewing."
-        res = _call_backend_readonly(
-            cl, auditor, prompt, cfg, report, usage_by_agent,
-            session=auditor_session if cfg.strategy == "chained" else None,
-            attach=None if auditor == "gemini" else diff_patch_path,
-            schema_dict=agy_client.VERDICT_SCHEMA if auditor == "gemini" else None,
-            schema_name="agy-verdict-schema.json",
-        )
-        if not res.ok:
+        # Recorded before anything is spent: a re-run finds the same auditor
+        save_state(phase="report", diff_patch_file=str(diff_patch_path))
+        while True:
+            p = cl.backends(cfg).get(auditor)
+            prep = p.prepare([cfg.plan_path], attach=diff_patch_path,
+                             attach_label="DIFF (git diff)")
+            prompt = cl.build_verify_review_prompt(
+                cfg.plan_path.name, intent_text, cfg.review_rules, settled, [],
+                doc_ref=prep.ref(cfg.plan_path))
+            diff_ref = prep.ref(diff_patch_path)
+            if diff_ref:
+                prompt += (f"\n\nThe git diff under review is the file {diff_ref} in this "
+                           "workspace: read all of it before reviewing.")
+            res, verdict, auditor_session = _ask_json(
+                cl, cfg, auditor, prompt, usage_by_agent, parse=_parse_verdict(cl),
+                session=auditor_session, prepared=prep, schema=VERDICT_SCHEMA,
+                retries=cfg.review_parse_retries)
+            if res.ok:
+                break
+            # A usage limit may hand the audit on, but only before the auditor
+            # has findings: it has to deliberate on and fix its own.
+            if (res.rate_limited and choice and not choice.pinned and cfg.reviewer_priority
+                    and not findings_numbered):
+                spent = auditor
+                moved = selection.fail_over(
+                    "auditor", choice, order=cfg.reviewer_priority, excluded=implementer,
+                    checks=cfg.hook_checks, reset_at=res.reset_at)
+                report.warnings += [w for w in choice.warnings if w not in report.warnings]
+                if moved:
+                    cl.backends(cfg).close(spent, report, "replaced")
+                    auditor = cfg.verify_reviewer = report.auditor = choice.name
+                    auditor_session = None
+                    save_state()
+                    cl.backends(cfg).get(auditor).ready(report)
+                    continue
+                save_state()
+                res.stderr = ("every auditor in the priority order is at its usage limit: "
+                              f"{selection.limits_text(choice.exhausted)}. {res.stderr}")
             cl.record_failure(res, f"audit Phase A ({auditor}) failed", cfg, report)
             return cl.EXIT_ERROR
-        if res.session_id:
-            auditor_session = res.session_id
-        verdict = cl.parse_verdict(res.text)
-        for _ in range(cfg.review_parse_retries):
-            if verdict.raw_ok:
-                break
-            res = _call_backend_readonly(
-                cl, auditor,
-                prompt + "\n\nIMPORTANT: your PREVIOUS reply was not valid JSON. Respond with ONLY the raw JSON object.",
-                cfg, report, usage_by_agent,
-                session=auditor_session if cfg.strategy == "chained" else None,
-                attach=None if auditor == "gemini" else diff_patch_path,
-                schema_dict=agy_client.VERDICT_SCHEMA if auditor == "gemini" else None,
-                schema_name="agy-verdict-schema.json",
-            )
-            if not res.ok:
-                cl.record_failure(res, f"audit Phase A retry ({auditor}) failed", cfg, report)
-                return cl.EXIT_ERROR
-            if res.session_id:
-                auditor_session = res.session_id
-            verdict = cl.parse_verdict(res.text)
-        if not verdict.raw_ok:
+        if verdict is None:
             report.outcome = "error"
             report.error = "audit Phase A: auditor reply was not valid JSON even after retry"
             log(f"ERROR {report.error}")
             return cl.EXIT_ERROR
+        p.note_model(report, res, "auditor")
 
         for s in verdict.strengths:
             if s not in report.strengths:
@@ -1088,72 +1106,24 @@ def run_audit_stage(cl, cfg, report) -> int:
             }, indent=2, ensure_ascii=False), encoding="utf-8")
         report.audit_findings_file = str(findings_file)
 
-        if verdict.open_questions:
-            fresh = [q for q in verdict.open_questions if q["question"] not in settled]
-            if fresh:
-                oq_path = cfg.history_dir / "open-questions.json"
-                if not cfg.dry_run:
-                    oq_path.write_text(
-                        json.dumps([{**q, "answer": ""} for q in fresh],
-                                   indent=2, ensure_ascii=False), encoding="utf-8")
-                report.open_questions_file = str(oq_path)
-                report.open_questions = fresh
-                report.outcome = "blocked-on-human"
-                return cl.EXIT_BLOCKED_ON_HUMAN
+        if _ask_human(cfg, report, verdict.open_questions, settled):
+            save_state()
+            return cl.EXIT_BLOCKED_ON_HUMAN
 
         if not findings_numbered:
             log(f"audit Phase A clean ({auditor}): 0 blocking, {len(verdict.minor)} minor")
-            applied_paths = None
-            if is_worktree_mode and not cfg.dry_run:
-                owner_repos = [Path(r["repo"]) for r in impl_state.get("repos") or []]
-                if _guard_branches(cl, owner_repos, report, "commit"):
-                    return cl.EXIT_BLOCKED_ON_BRANCH
-                if implementer == "glm":
-                    applied_paths = cl.delegate_apply_all(cfg, report)
-                    if applied_paths is None:
-                        return cl.EXIT_ERROR
-                else:
-                    applied_paths = {}
-                    for r in per_repo:
-                        if r["diff"].strip():
-                            paths = _apply_patch_to_repo(cl, r["repo"], r["diff"])
-                            applied_paths[Path(r["repo"]).resolve()] = paths
-            if not cfg.dry_run and not cfg.no_commit:
-                rc = _commit_touched_repos(cl, cfg, report, repos, intent_text,
-                                           minors_total, applied_paths=applied_paths)
-                if rc != cl.EXIT_CONSENSUS:
-                    return rc
-                if is_worktree_mode:
-                    if implementer == "glm":
-                        cl.delegate_clean_all(cfg, report)
-                    elif impl_state.get("workspace_root"):
-                        ws_root = Path(impl_state["workspace_root"])
-                        if ws_root.exists():
-                            ws_tmp = agy_client.WriteWorkspace(ws_root)
-                            ws_tmp.worktrees = {
-                                Path(r["repo"]).resolve(): Path(r["worktree"])
-                                for r in impl_state.get("repos") or []
-                            }
-                            ws_tmp.remove()
+            rc = _land(cl, cfg, report, impl_state or {}, repos, intent_text, minors_total,
+                       is_worktree_mode=is_worktree_mode)
+            if rc != cl.EXIT_CONSENSUS:
+                return rc
+            save_state(phase="clean", findings=[], minors=minors_total, commits=report.commits)
             report.outcome = "audit-clean"
             return cl.EXIT_CONSENSUS
 
         # Blocking findings present
-        audit_state = {
-            **audit_state,
-            "round": audit_round,
-            "implementer": implementer,
-            "auditor": auditor,
-            "phase": "findings-reported",
-            "auditor_session_id": auditor_session,
-            "implementer_session_id": impl_session,
-            "findings": findings_numbered,
-            "findings_file": str(findings_file),
-            "diff_patch_file": str(diff_patch_path),
-            "minors": minors_total,
-        }
-        if not cfg.dry_run:
-            pipeline_roles.save_audit_state(cfg.history_dir, audit_state)
+        save_state(phase="findings-reported", findings=findings_numbered,
+                   findings_file=str(findings_file), diff_patch_file=str(diff_patch_path),
+                   minors=minors_total)
         report.blocking_remaining = verdict.blocking
         report.minor_remaining = verdict.minor
         log(f"audit Phase A reported {len(findings_numbered)} blocking finding(s) -> {findings_file}")
@@ -1177,52 +1147,27 @@ def run_audit_stage(cl, cfg, report) -> int:
         for d_round in range(1, cfg.max_deliberation_rounds + 1):
             log(f"audit Phase B deliberation round {d_round}/{cfg.max_deliberation_rounds}: "
                 f"implementer ({implementer}) evaluating {len(working_findings)} finding(s)")
-            diff_ref = None
-            if implementer == "gemini" and diff_patch_path.is_file() and not cfg.dry_run:
-                g = _ensure_gemini_readonly(cl, cfg, report)
-                diff_ref = g.place(diff_patch_path)
+            prep = cl.backends(cfg).get(implementer).prepare(
+                attach=diff_patch_path if diff_patch_path.is_file() else None,
+                attach_label="DIFF (git diff)")
             impl_prompt = pipeline_roles.build_implementer_deliberation_prompt(
-                intent_text, working_findings, prior_delib, settled, diff_ref=diff_ref)
-            impl_res = _call_backend_readonly(
-                cl, implementer, impl_prompt, cfg, report, usage_by_agent,
-                session=impl_session if (cfg.strategy == "chained" and implementer != "glm") else None,
-                attach=diff_patch_path if (implementer != "gemini" and diff_patch_path.is_file()) else None,
-                schema_dict=agy_client.DELIBERATION_SCHEMA if implementer == "gemini" else None,
-                schema_name="agy-deliberation-schema.json",
-            )
+                intent_text, working_findings, prior_delib, settled,
+                diff_ref=prep.ref(diff_patch_path))
+            impl_res, parsed_i, impl_session = _ask_json(
+                cl, cfg, implementer, impl_prompt, usage_by_agent,
+                parse=pipeline_roles.parse_implementer_deliberation,
+                session=impl_session, prepared=prep, schema=DELIBERATION_SCHEMA)
             if not impl_res.ok:
                 cl.record_failure(impl_res, f"deliberation implementer ({implementer}) failed", cfg, report)
                 return cl.EXIT_ERROR
-            if impl_res.session_id:
-                impl_session = impl_res.session_id
-            ok_i, parsed_i = pipeline_roles.parse_implementer_deliberation(impl_res.text)
-            if not ok_i:
-                impl_res = _call_backend_readonly(
-                    cl, implementer,
-                    impl_prompt + "\n\nIMPORTANT: respond with ONLY the raw JSON object.",
-                    cfg, report, usage_by_agent,
-                    session=impl_session if (cfg.strategy == "chained" and implementer != "glm") else None,
-                    schema_dict=agy_client.DELIBERATION_SCHEMA if implementer == "gemini" else None,
-                    schema_name="agy-deliberation-schema.json",
-                )
-                ok_i, parsed_i = pipeline_roles.parse_implementer_deliberation(impl_res.text)
-            if not ok_i:
+            if parsed_i is None:
                 report.outcome = "error"
                 report.error = "deliberation: implementer reply was not valid JSON"
                 return cl.EXIT_ERROR
 
-            if parsed_i["open_questions"]:
-                fresh = [q for q in parsed_i["open_questions"] if q["question"] not in settled]
-                if fresh:
-                    oq_path = cfg.history_dir / "open-questions.json"
-                    if not cfg.dry_run:
-                        oq_path.write_text(
-                            json.dumps([{**q, "answer": ""} for q in fresh],
-                                       indent=2, ensure_ascii=False), encoding="utf-8")
-                    report.open_questions_file = str(oq_path)
-                    report.open_questions = fresh
-                    report.outcome = "blocked-on-human"
-                    return cl.EXIT_BLOCKED_ON_HUMAN
+            if _ask_human(cfg, report, parsed_i["open_questions"], settled):
+                save_state()
+                return cl.EXIT_BLOCKED_ON_HUMAN
 
             stances = {f["id"]: f for f in parsed_i["findings"]}
             all_agreed = bool(working_findings) and all(
@@ -1255,29 +1200,23 @@ def run_audit_stage(cl, cfg, report) -> int:
             log(f"audit Phase B round {d_round}: auditor ({auditor}) responding to disputes/refinements")
             aud_prompt = pipeline_roles.build_auditor_deliberation_prompt(
                 intent_text, working_findings, parsed_i, settled)
-            aud_res = _call_backend_readonly(
-                cl, auditor, aud_prompt, cfg, report, usage_by_agent,
-                session=auditor_session if cfg.strategy == "chained" else None,
-                schema_dict=agy_client.AUDIT_DELIBERATION_RESPONSE_SCHEMA if auditor == "gemini" else None,
-                schema_name="agy-audit-delib-response-schema.json",
-            )
+            # an auditor that starts fresh has not seen the diff
+            prep = cl.backends(cfg).get(auditor).prepare(
+                attach=(diff_patch_path if diff_patch_path.is_file()
+                        and not (auditor_session and cfg.strategy == "chained") else None),
+                attach_label="DIFF (git diff)")
+            if prep.ref(diff_patch_path):
+                aud_prompt += (f"\n\nThe audited git diff is the file {prep.ref(diff_patch_path)} "
+                               "in this workspace.")
+            aud_res, parsed_a, auditor_session = _ask_json(
+                cl, cfg, auditor, aud_prompt, usage_by_agent,
+                parse=pipeline_roles.parse_auditor_deliberation,
+                session=auditor_session, prepared=prep,
+                schema=AUDIT_DELIBERATION_RESPONSE_SCHEMA)
             if not aud_res.ok:
                 cl.record_failure(aud_res, f"deliberation auditor ({auditor}) failed", cfg, report)
                 return cl.EXIT_ERROR
-            if aud_res.session_id:
-                auditor_session = aud_res.session_id
-            ok_a, parsed_a = pipeline_roles.parse_auditor_deliberation(aud_res.text)
-            if not ok_a:
-                aud_res = _call_backend_readonly(
-                    cl, auditor,
-                    aud_prompt + "\n\nIMPORTANT: respond with ONLY the raw JSON object.",
-                    cfg, report, usage_by_agent,
-                    session=auditor_session if cfg.strategy == "chained" else None,
-                    schema_dict=agy_client.AUDIT_DELIBERATION_RESPONSE_SCHEMA if auditor == "gemini" else None,
-                    schema_name="agy-audit-delib-response-schema.json",
-                )
-                ok_a, parsed_a = pipeline_roles.parse_auditor_deliberation(aud_res.text)
-            if not ok_a:
+            if parsed_a is None:
                 report.outcome = "error"
                 report.error = "deliberation: auditor reply was not valid JSON"
                 return cl.EXIT_ERROR
@@ -1288,18 +1227,9 @@ def run_audit_stage(cl, cfg, report) -> int:
                                 "auditor": parsed_a, "consensus": parsed_a["resolved"]},
                                indent=2, ensure_ascii=False), encoding="utf-8")
 
-            if parsed_a["open_questions"]:
-                fresh = [q for q in parsed_a["open_questions"] if q["question"] not in settled]
-                if fresh:
-                    oq_path = cfg.history_dir / "open-questions.json"
-                    if not cfg.dry_run:
-                        oq_path.write_text(
-                            json.dumps([{**q, "answer": ""} for q in fresh],
-                                       indent=2, ensure_ascii=False), encoding="utf-8")
-                    report.open_questions_file = str(oq_path)
-                    report.open_questions = fresh
-                    report.outcome = "blocked-on-human"
-                    return cl.EXIT_BLOCKED_ON_HUMAN
+            if _ask_human(cfg, report, parsed_a["open_questions"], settled):
+                save_state()
+                return cl.EXIT_BLOCKED_ON_HUMAN
 
             if parsed_a["resolved"]:
                 fix_plan = parsed_a
@@ -1314,11 +1244,7 @@ def run_audit_stage(cl, cfg, report) -> int:
             ]
 
         if fix_plan is None:
-            audit_state = {**audit_state, "phase": "deadlock",
-                           "auditor_session_id": auditor_session,
-                           "implementer_session_id": impl_session}
-            if not cfg.dry_run:
-                pipeline_roles.save_audit_state(cfg.history_dir, audit_state)
+            save_state(phase="deadlock")
             report.outcome = "audit-deadlock"
             log("AUDIT DEADLOCK: auditor and implementer did not converge on a fix plan")
             return cl.EXIT_VERIFY_NO_CONSENSUS
@@ -1326,14 +1252,7 @@ def run_audit_stage(cl, cfg, report) -> int:
         if not cfg.dry_run:
             fix_plan_file.write_text(json.dumps(fix_plan, indent=2, ensure_ascii=False),
                                      encoding="utf-8")
-            audit_state = {
-                **audit_state,
-                "phase": "fix-consensus",
-                "auditor_session_id": auditor_session,
-                "implementer_session_id": impl_session,
-                "fix_plan_file": str(fix_plan_file),
-            }
-            pipeline_roles.save_audit_state(cfg.history_dir, audit_state)
+            save_state(phase="fix-consensus", fix_plan_file=str(fix_plan_file))
         report.audit_fix_plan_file = str(fix_plan_file)
         if target_phase == "deliberate":
             report.outcome = "fix-consensus"
@@ -1356,15 +1275,19 @@ def run_audit_stage(cl, cfg, report) -> int:
             return cl.EXIT_ERROR
         if not fix_plan.get("agreed_fixes"):
             log("audit Phase C: all findings were withdrawn during deliberation - no edits needed")
-            if not cfg.dry_run and not cfg.no_commit:
-                rc = _commit_touched_repos(cl, cfg, report, repos, intent_text, minors_total)
-                if rc != cl.EXIT_CONSENSUS:
-                    return rc
+            rc = _land(cl, cfg, report, impl_state or {}, repos, intent_text, minors_total,
+                       is_worktree_mode=is_worktree_mode)
+            if rc != cl.EXIT_CONSENSUS:
+                return rc
+            save_state(phase="verified", commits=report.commits)
             report.outcome = "audit-verified"
             return cl.EXIT_CONSENSUS
 
         pre_fix_refs: dict = {}
-        fix_ws: Optional[agy_client.WriteWorkspace] = None
+        fix_ws: Optional[workspaces.WriteWorkspace] = None
+        impl_worktrees: dict = {}      # where a fix made elsewhere has to go
+        prov = cl.backends(cfg).get(auditor)
+        ws_key = [str(cfg.plan_path), *(str(Path(r).resolve()) for r in repos)]
         if is_worktree_mode:
             worktrees_by_repo = {
                 Path(r["repo"]).resolve(): Path(r["worktree"])
@@ -1378,17 +1301,21 @@ def run_audit_stage(cl, cfg, report) -> int:
                                "commit", "--allow-empty", "--no-verify",
                                "-m", f"countersign pre-audit-fix r{audit_round}")
                     pre_fix_refs[str(repo)] = cl.git_run(wt, "rev-parse", "HEAD").stdout.strip()
+                if prov.isolated:
+                    # It edits only checkouts its sandbox or guard was set up
+                    # for: a second set, at the commit just made.
+                    impl_worktrees = worktrees_by_repo
+                    fix_ws = edit_workspace(prov, "audit-fix", ws_key)
+                    for note in fix_ws.ensure(list(impl_worktrees), reset=True, revisions={
+                            repo: pre_fix_refs[str(repo)] for repo in impl_worktrees}):
+                        log(f"audit Phase C workspace: {note}")
+                    fix_ws_root = str(fix_ws.root)
+                    worktrees_by_repo = dict(fix_ws.worktrees)
         else:
-            # Working-tree mode (Claude implemented): isolate auditor edits in a
-            # seeded WriteWorkspace so the owner's tree stays untouched until Phase D!
-            seed_diffs = {}
-            excludes = {Path(r): cl.artifact_excludes(Path(r), cfg.plan_path) for r in repos}
-            for r in repos:
-                r = Path(r).resolve()
-                cl.git_run(r, "add", "-N", "--", *(["."] + excludes[r]))
-                seed_diffs[r] = cl.git_run(r, "diff", "--binary", "HEAD", "--", *(["."] + excludes[r])).stdout
-            fix_ws = agy_client.WriteWorkspace.for_run(
-                "audit-fix", [str(cfg.plan_path), *(str(Path(r).resolve()) for r in repos)])
+            # Working-tree mode: isolate the auditor's edits in a seeded
+            # WriteWorkspace so the owner's tree stays untouched until Phase D!
+            seed_diffs = seed_working_trees(cl, cfg, repos)
+            fix_ws = edit_workspace(prov, "audit-fix", ws_key)
             if not cfg.dry_run:
                 for note in fix_ws.ensure(repos, reset=True, seed_diffs=seed_diffs):
                     log(f"audit Phase C workspace: {note}")
@@ -1418,18 +1345,13 @@ def run_audit_stage(cl, cfg, report) -> int:
                 if p_text.strip():
                     patch_parts.append(f"### repo: {repo.name}\n{p_text.strip()}")
             cl.write_atomic(fix_patch_path, ("\n".join(patch_parts) + "\n") if patch_parts else "(no diff)\n")
+            for repo, wt in impl_worktrees.items():
+                _apply_patch_to_repo(cl, wt, per_repo_fix_patches[str(repo)], check_overlap=False)
             fix_checks = _run_worktree_checks(cfg.checks, worktrees_by_repo, cfg.timeout)
-            audit_state = {
-                **audit_state,
-                "phase": "fix-applied",
-                "fix_patch_file": str(fix_patch_path),
-                "fix_summary": fix_summary,
-                "fix_checks": fix_checks,
-                "fix_workspace_root": fix_ws_root,
-                "pre_fix_refs": pre_fix_refs,
-                "per_repo_fix_patches": per_repo_fix_patches,
-            }
-            pipeline_roles.save_audit_state(cfg.history_dir, audit_state)
+            save_state(phase="fix-applied", fix_patch_file=str(fix_patch_path),
+                       fix_summary=fix_summary, fix_checks=fix_checks,
+                       fix_workspace_root=fix_ws_root, pre_fix_refs=pre_fix_refs,
+                       per_repo_fix_patches=per_repo_fix_patches)
         report.audit_fix_patch = str(fix_patch_path)
         if target_phase == "apply-fix":
             report.outcome = "audit-fix-applied"
@@ -1443,36 +1365,20 @@ def run_audit_stage(cl, cfg, report) -> int:
             fix_plan = json.loads(fix_plan_file.read_text(encoding="utf-8"))
         patch_file = Path(audit_state.get("fix_patch_file") or fix_patch_path)
         fix_patch_text = patch_file.read_text(encoding="utf-8") if patch_file.is_file() else ""
-        patch_ref = None
-        if implementer == "gemini" and patch_file.is_file() and not cfg.dry_run:
-            g = _ensure_gemini_readonly(cl, cfg, report)
-            patch_ref = g.place(patch_file)
+        prep = cl.backends(cfg).get(implementer).prepare(
+            [patch_file] if patch_file.is_file() else [])
         log(f"audit Phase D: implementer ({implementer}) checking auditor's fix patch & recording lessons")
         check_prompt = pipeline_roles.build_implementer_fix_check_prompt(
             intent_text, fix_plan or {}, fix_patch_text, fix_summary, fix_checks,
-            patch_ref=patch_ref)
-        check_res = _call_backend_readonly(
-            cl, implementer, check_prompt, cfg, report, usage_by_agent,
-            session=impl_session if (cfg.strategy == "chained" and implementer != "glm") else None,
-            attach=None,
-            schema_dict=agy_client.FIX_CHECK_SCHEMA if implementer == "gemini" else None,
-            schema_name="agy-fix-check-schema.json",
-        )
+            patch_ref=prep.ref(patch_file))
+        check_res, parsed_c, impl_session = _ask_json(
+            cl, cfg, implementer, check_prompt, usage_by_agent,
+            parse=pipeline_roles.parse_fix_check, session=impl_session, prepared=prep,
+            schema=FIX_CHECK_SCHEMA)
         if not check_res.ok:
             cl.record_failure(check_res, f"audit Phase D ({implementer}) failed", cfg, report)
             return cl.EXIT_ERROR
-        ok_c, parsed_c = pipeline_roles.parse_fix_check(check_res.text)
-        if not ok_c:
-            check_res = _call_backend_readonly(
-                cl, implementer,
-                check_prompt + "\n\nIMPORTANT: respond with ONLY the raw JSON object.",
-                cfg, report, usage_by_agent,
-                session=impl_session if (cfg.strategy == "chained" and implementer != "glm") else None,
-                schema_dict=agy_client.FIX_CHECK_SCHEMA if implementer == "gemini" else None,
-                schema_name="agy-fix-check-schema.json",
-            )
-            ok_c, parsed_c = pipeline_roles.parse_fix_check(check_res.text)
-        if not ok_c:
+        if parsed_c is None:
             report.outcome = "error"
             report.error = "audit Phase D: implementer fix-check reply was not valid JSON"
             return cl.EXIT_ERROR
@@ -1486,11 +1392,7 @@ def run_audit_stage(cl, cfg, report) -> int:
             })
 
         if parsed_c["verdict"] == "disagree":
-            if not cfg.dry_run:
-                pipeline_roles.save_audit_state(cfg.history_dir, {
-                    **audit_state, "phase": "fix-disputed",
-                    "disagreements": parsed_c["disagreements"],
-                })
+            save_state(phase="fix-disputed", disagreements=parsed_c["disagreements"])
             report.outcome = "audit-fix-disputed"
             log(f"AUDIT FIX DISPUTED by implementer ({implementer}): "
                 f"{len(parsed_c['disagreements'])} disagreement(s); nothing applied or committed")
@@ -1499,66 +1401,14 @@ def run_audit_stage(cl, cfg, report) -> int:
         # Implementer agreed! Apply verified changes & auto-commit (unless --no-commit)
         log(f"audit Phase D: implementer ({implementer}) AGREED with auditor's fix "
             f"({len(parsed_c['lessons_learned'])} lesson(s) recorded)")
-        applied_paths = None
+        rc = _land(cl, cfg, report, impl_state or {}, repos, intent_text, minors_total,
+                   is_worktree_mode=is_worktree_mode,
+                   fix_patches=audit_state.get("per_repo_fix_patches"))
+        if rc != cl.EXIT_CONSENSUS:
+            return rc
         if not cfg.dry_run:
-            if is_worktree_mode:
-                owner_repos = [Path(r["repo"]) for r in impl_state.get("repos") or []]
-                if _guard_branches(cl, owner_repos, report, "commit"):
-                    return cl.EXIT_BLOCKED_ON_BRANCH
-                if implementer == "glm":
-                    applied_paths = cl.delegate_apply_all(cfg, report)
-                    if applied_paths is None:
-                        return cl.EXIT_ERROR
-                else:
-                    applied_paths = {}
-                    for r in impl_state.get("repos") or []:
-                        repo, wt, base = Path(r["repo"]), Path(r["worktree"]), str(r["base"])
-                        cl.git_run(wt, "add", "-A", "-N", "--", ".")
-                        full_patch = cl.git_run(wt, "diff", "--binary", base, "--", ".").stdout
-                        if full_patch.strip():
-                            paths = _apply_patch_to_repo(cl, repo, full_patch)
-                            applied_paths[repo.resolve()] = paths
-            else:
-                # Apply the auditor's fix patch onto the owner's feature-branch checkout
-                per_repo_patches = audit_state.get("per_repo_fix_patches") or {}
-                owner_repos = [Path(r) for r in per_repo_patches if per_repo_patches[r].strip()]
-                if _guard_branches(cl, owner_repos, report, "commit"):
-                    return cl.EXIT_BLOCKED_ON_BRANCH
-                for repo_str, p_text in per_repo_patches.items():
-                    if p_text.strip():
-                        # Overlap check is False here because the patch was generated
-                        # directly on top of the owner's uncommitted working-tree state
-                        _apply_patch_to_repo(cl, Path(repo_str), p_text, check_overlap=False)
-
-            if not cfg.no_commit:
-                rc = _commit_touched_repos(cl, cfg, report, repos, intent_text,
-                                           minors_total, applied_paths=applied_paths)
-                if rc != cl.EXIT_CONSENSUS:
-                    return rc
-                # Clean up temporary worktrees after successful commit
-                if is_worktree_mode:
-                    if implementer == "glm":
-                        cl.delegate_clean_all(cfg, report)
-                    elif impl_state.get("workspace_root"):
-                        ws_root = Path(impl_state["workspace_root"])
-                        if ws_root.exists():
-                            ws_tmp = agy_client.WriteWorkspace(ws_root)
-                            ws_tmp.worktrees = {
-                                Path(r["repo"]).resolve(): Path(r["worktree"])
-                                for r in impl_state.get("repos") or []
-                            }
-                            ws_tmp.remove()
-            if fix_ws_root and Path(fix_ws_root).exists():
-                ws_fix = agy_client.WriteWorkspace(Path(fix_ws_root))
-                ws_fix.worktrees = {
-                    Path(r).resolve(): Path(fix_ws_root) / Path(r).name
-                    for r in repos
-                    if (Path(fix_ws_root) / Path(r).name).exists()
-                }
-                ws_fix.remove()
-            pipeline_roles.save_audit_state(cfg.history_dir, {
-                **audit_state, "phase": "verified", "commits": report.commits,
-            })
+            _drop_fix_workspace(fix_ws_root)
+        save_state(phase="verified", commits=report.commits)
 
         report.outcome = "audit-verified"
         return cl.EXIT_CONSENSUS

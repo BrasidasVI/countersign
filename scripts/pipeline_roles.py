@@ -16,26 +16,14 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from providers import ADAPTERS  # noqa: E402
 from zcode_common import OrchestratorError, extract_json_object  # noqa: E402
 
-ALL_BACKENDS = ("claude", "gemini", "glm")
-MODEL_FAMILY = {"glm": "zai", "gemini": "google", "claude": "anthropic"}
-
+# Derived from the adapter table: a provider is described in one place.
+ALL_BACKENDS = tuple(ADAPTERS)
+MODEL_FAMILY = {name: p.family for name, p in ADAPTERS.items()}
 # Accepts model names, company/tool names, or role names.
-BACKEND_ALIASES = {
-    "claude": "claude",
-    "claude-code": "claude",
-    "claudecode": "claude",
-    "anthropic": "claude",
-    "gemini": "gemini",
-    "google": "gemini",
-    "antigravity": "gemini",
-    "agy": "gemini",
-    "glm": "glm",
-    "zcode": "glm",
-    "z.ai": "glm",
-    "zai": "glm",
-}
+BACKEND_ALIASES = {alias: name for name, p in ADAPTERS.items() for alias in p.aliases}
 
 ROLE_ALIASES = {
     "drafter": "drafter",
@@ -49,74 +37,37 @@ def same_model_family(a: str, b: str) -> bool:
     return MODEL_FAMILY.get(a, a) == MODEL_FAMILY.get(b, b)
 
 
-def default_reviewer_for(drafter: str) -> str:
-    """Second-opinion default reviewer when none is explicitly configured."""
-    return "claude" if drafter == "gemini" else "gemini"
-
-
 def resolve_backend_target(spec: Optional[str], *, drafter: str,
                            reviewer: Optional[str] = None,
                            default_role: str = "drafter",
                            allow_roles: bool = True) -> str:
     """Resolve a user-supplied model, company/tool, or role string to a
-    canonical backend ('claude' | 'gemini' | 'glm').
+    canonical backend name (ALL_BACKENDS).
 
     When `spec` is None or blank, resolves via `default_role` ('drafter' for
-    implementation; 'reviewer' for review).
+    implementation; 'reviewer' for review). There is no built-in reviewer: the
+    role resolves only when one is known.
     """
+    def the_reviewer() -> str:
+        if not reviewer:
+            raise OrchestratorError(
+                "the role 'reviewer' names nobody yet: no reviewer is recorded for this plan "
+                "or set as countersign.reviewer - name a provider instead")
+        return reviewer
+
     raw = (spec or "").strip().lower()
     if not raw:
-        if default_role == "reviewer":
-            return reviewer or default_reviewer_for(drafter)
-        return drafter
+        return the_reviewer() if default_role == "reviewer" else drafter
     if raw in BACKEND_ALIASES:
         return BACKEND_ALIASES[raw]
     if allow_roles and raw in ROLE_ALIASES:
-        role = ROLE_ALIASES[raw]
-        if role == "drafter":
-            return drafter
-        return reviewer or default_reviewer_for(drafter)
-    accepted = ("models: claude, gemini, glm; "
-                "companies/tools: anthropic, google, antigravity, agy, z.ai, zcode")
+        return drafter if ROLE_ALIASES[raw] == "drafter" else the_reviewer()
+    accepted = (f"models: {', '.join(ALL_BACKENDS)}; companies/tools: "
+                + ", ".join(a for a in BACKEND_ALIASES if a not in ALL_BACKENDS))
     if allow_roles:
         accepted += "; roles: drafter, reviewer"
     raise OrchestratorError(
         f"unknown target {spec!r} - expected one of ({accepted})")
-
-
-def resolve_auditor(explicit_auditor: Optional[str], *,
-                    implementer: str, drafter: str,
-                    plan_reviewer: Optional[str] = None) -> str:
-    """Determine who audits the implementation, and enforce the hard
-    no-self-audit invariant: the implementer can NEVER also be the auditor.
-
-    Rules:
-      - If an explicit auditor target is provided, resolve it and refuse if it
-        is in the same model family as `implementer`.
-      - Otherwise:
-          * When `implementer == drafter` (e.g. Claude implemented), default to
-            the plan reviewer (if it is not the same family as implementer),
-            else the first non-matching backend in preference order.
-          * When `implementer != drafter` (e.g. Gemini or GLM implemented),
-            default to `drafter` (e.g. Claude Code).
-    """
-    if explicit_auditor:
-        auditor = resolve_backend_target(
-            explicit_auditor, drafter=drafter, reviewer=plan_reviewer,
-            allow_roles=True)
-    else:
-        if same_model_family(implementer, drafter):
-            candidate = plan_reviewer or default_reviewer_for(drafter)
-            if not same_model_family(candidate, implementer):
-                auditor = candidate
-            else:
-                auditor = next(b for b in ("gemini", "claude", "glm")
-                               if not same_model_family(b, implementer))
-        else:
-            auditor = drafter
-
-    enforce_no_self_audit(implementer, auditor)
-    return auditor
 
 
 def enforce_no_self_audit(implementer: str, auditor: str) -> None:

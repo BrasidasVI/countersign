@@ -91,6 +91,7 @@ Usage limits (Claude Pro / z.ai 5h+weekly windows):
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -114,6 +115,7 @@ EXIT_BLOCKED_ON_BRANCH = 5
 EXIT_VERIFY_NO_CONSENSUS = 6
 EXIT_AWAITING_CONDUCTOR = 7
 EXIT_AUDIT_DISPUTED = 8
+EXIT_NEEDS_PROVIDER_CHOICE = 9     # several providers could take the role: ask the user
 
 DEFAULT_MAX_ITERATIONS = 5
 DEFAULT_VERIFY_ITERATIONS = 3
@@ -155,31 +157,19 @@ from zcode_common import (  # noqa: E402
     zcode_model_desc,
     zcode_usage_entry,
 )
-import agy_client  # noqa: E402  (same directory; the Gemini reviewer adapter)
+import agy_client  # noqa: E402  (same directory; the Gemini adapter's CLI side)
 import pipeline_roles  # noqa: E402  (role routing, state persistence, deliberative audit)
 import pipeline_stages  # noqa: E402  (stepped review, role-routed impl, deliberative audit)
+import providers  # noqa: E402  (one adapter per agent CLI)
+import selection  # noqa: E402  (who reviews, who audits)
+from providers import AgentResult  # noqa: E402
+from schemas import VERDICT_SCHEMA  # noqa: E402
 
-# Who reviews, and which model family each backend is (the same family
-# implementing and reviewing is not a second opinion).
-REVIEWER_BACKENDS = ("glm", "gemini", "claude")
-MODEL_FAMILY = pipeline_roles.MODEL_FAMILY
-# A quota hit on the Gemini side is a five-hour or weekly window: one short
-# retry (a transient limit clears, a spent window does not), never the
-# exponential backoff a per-minute 429 deserves.
-GEMINI_MAX_RETRIES = 1
+REVIEWER_BACKENDS = selection.reviewer_backends()
 
 
 def same_model_family(a: str, b: str) -> bool:
     return pipeline_roles.same_model_family(a, b)
-
-
-# The usage report is keyed by the CLI that spent the tokens, and that
-# contract predates the reviewer choice: glm's tokens are "zcode".
-USAGE_KEY = {"glm": "zcode"}
-
-
-def usage_key(backend: str) -> str:
-    return USAGE_KEY.get(backend, backend)
 
 # A revise pass must re-emit the COMPLETE document (the prompt says so); the
 # protocol never licenses removal. Live runs on a ~158KB plan showed the
@@ -471,20 +461,6 @@ def load_review_rules(path: Optional[str], replace_defaults: bool = False) -> st
 # Agent calls
 # --------------------------------------------------------------------------
 
-@dataclass
-class AgentResult:
-    ok: bool
-    text: str = ""
-    session_id: Optional[str] = None
-    usage: dict = field(default_factory=dict)
-    stderr: str = ""
-    rate_limited: bool = False
-    model: Optional[str] = None   # the model the CLI reported for the call
-    tool_denials: list = field(default_factory=list)   # gemini: what the guard blocked
-    quota_note: str = ""          # gemini: where the quota stands (rate-limited report)
-    retries: Optional[int] = None # retries the call was actually given, when not cfg's
-
-
 def _invoke_with_retries(fn, *, cfg, label: str) -> AgentResult:
     """Run an agent call, retrying with exponential backoff on rate/quota signals.
 
@@ -620,12 +596,15 @@ def _brief_section(brief_text: str) -> str:
 
 def build_review_prompt(plan_name: str, rules_text: str, brief_text: str = "",
                         settled: Optional[dict] = None,
-                        doc_ref: Optional[str] = None) -> str:
+                        doc_ref: Optional[str] = None,
+                        prior_objections: Optional[list] = None) -> str:
     # Prompt shape validated live against ZCode 0.16.3; the invariant block and the
     # open_questions channel were added after live testing showed plans passing with
     # unchallenged rollout risks and silently-made product decisions.
     # doc_ref: the plan is a file in the reviewer's workspace rather than an
-    # attachment (the gemini reviewer reads a checkout of the repository itself).
+    # attachment (an isolated reviewer reads a checkout of the repository itself).
+    # prior_objections: what the previous round raised, for a reviewer with no
+    # memory of it (another provider took over, or its session is gone).
     if doc_ref:
         opening = ("You are the reviewing agent in a two-agent consensus workflow. "
                    f"Review the plan document {plan_name}. Its full text is the file "
@@ -700,6 +679,12 @@ def build_review_prompt(plan_name: str, rules_text: str, brief_text: str = "",
             "them, or object to them):\n"
             + "".join(f"- Q: {q}\n  A: {a}\n" for q, a in settled.items())
         )
+    if prior_objections:
+        base += (
+            "\nPrior objections (raised in the previous round, by a reviewer whose session you "
+            "do not have; the plan has been revised since). Check that each one is resolved, "
+            "and raise again only what is not:\n"
+            + json.dumps(prior_objections, indent=2, ensure_ascii=False) + "\n")
     return base
 
 
@@ -893,8 +878,6 @@ def parse_verdict(text: str) -> Verdict:
 
 @dataclass
 class Config:
-    zcode_cmd: list[str]
-    claude_cmd: list[str]
     api_key: Optional[str]
     repo: Path
     plan_path: Path
@@ -903,6 +886,7 @@ class Config:
     timeout: int
     strategy: str          # "fresh" | "chained"
     dry_run: bool
+    report: Optional["RunReport"] = None
     review_rules: str = ""
     brief_text: str = ""
     decisions_file: Optional[str] = None
@@ -916,12 +900,22 @@ class Config:
     fork_transcript: Optional[Path] = None  # invoking chat transcript (measurable)
     fork_explicit: bool = False             # --fork-session-id given: always fork
     heartbeat_secs: int = DEFAULT_HEARTBEAT_SECS
-    implementer: str = "claude"             # "claude" | "glm" | "gemini"
-    verify_reviewer: str = "gemini"         # auditor backend; hard-enforced != implementer
+    implementer: str = "claude"
+    verify_reviewer: str = ""               # auditor backend; hard-enforced != implementer
     checks: list = field(default_factory=list)   # --check "<repo>:<cmd>|<cmd>"
-    reviewer: str = "gemini"                # who reviews the plan: "gemini" | "glm" | "claude"
-    drafter: str = "claude"                 # host/plan author: "claude" | "gemini" | "glm"
-    agy_cmd: list = field(default_factory=list)  # the Antigravity CLI (gemini backend)
+    reviewer: str = ""                      # who reviews the plan ("": this stage needs nobody)
+    drafter: str = "claude"                 # host/plan author
+    # How each role was filled, and what allows it to change (selection.py)
+    reviewer_choice: Optional[selection.Choice] = None
+    auditor_choice: Optional[selection.Choice] = None
+    reviewer_priority: list = field(default_factory=list)
+    hook_checks: Optional[providers.HookChecks] = None
+    providers: Optional[providers.Registry] = None   # the adapters in use; see backends()
+    cli_paths: dict = field(default_factory=dict)    # provider -> explicit CLI path
+    # Each CLI's command, located by its adapter on first use
+    claude_cmd: list = field(default_factory=list)
+    zcode_cmd: list = field(default_factory=list)
+    agy_cmd: list = field(default_factory=list)
     gemini_model: Optional[str] = None      # None/auto: the strongest model the account lists
     gemini_effort: str = agy_client.DEFAULT_EFFORT
     gemini: Optional[object] = None         # GeminiReviewer, once a run has prepared it
@@ -956,36 +950,35 @@ def write_atomic(path: Path, text: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def backends(cfg: Config) -> providers.Registry:
+    """The run's adapters (scripts/providers.py), made on first use."""
+    if cfg.providers is None:
+        cfg.providers = providers.Registry(sys.modules[__name__], cfg)
+    return cfg.providers
+
+
 def drafter(prompt: str, cfg: Config, session: Optional[str], mode: str,
             fork: bool = False, timeout: Optional[int] = None) -> AgentResult:
+    """One drafter call. mode "plan" returns text (a revised plan); mode
+    "acceptEdits" edits the user's checkout, for a provider that can."""
     if cfg.dry_run:
         log(f"DRY-RUN drafter {cfg.drafter} (mode={mode}, resume={'yes' if session else 'no'}, "
             f"fork={'yes' if fork else 'no'}): {prompt[:120].replace(chr(10), ' ')}...")
         return AgentResult(ok=True, text="<dry-run revised plan>", session_id="dry-run")
-    if cfg.drafter == "gemini":
-        if cfg.gemini is None:
-            raise OrchestratorError("the Gemini drafter was not prepared for this run")
-        res = cfg.gemini.call(prompt, session, schema=None)
-        return AgentResult(
-            ok=res.ok, text=getattr(res, "text", ""), session_id=res.session_id,
-            usage=getattr(res, "usage", {}), stderr=res.stderr,
-            rate_limited=res.rate_limited, model=getattr(res, "model", None),
-            tool_denials=getattr(res, "tool_denials", []),
-            retries=min(cfg.max_retries, GEMINI_MAX_RETRIES))
-    if cfg.drafter == "glm":
-        return call_zcode(prompt, cwd=cfg.repo, cfg=cfg, session_id=session, mode=mode)
-    return call_claude(prompt, cwd=cfg.repo, cfg=cfg, session_id=session,
-                       permission_mode=mode, fork=fork, timeout=timeout)
+    p = backends(cfg).get(cfg.drafter)
+    if mode == "acceptEdits":
+        return p.edit_in_place(prompt, session=session, fork=fork, timeout=timeout)
+    return p.read(prompt, session=session, fork=fork, timeout=timeout)
 
 
 def reviewer(prompt: str, cfg: Config, session: Optional[str],
-             attach: Optional[Path] = None) -> AgentResult:
-    """One reviewer call, in the plan-review stage's mode. `attach` is the
-    document under review (the plan, or a patch in verify): the zcode reviewer
-    gets it with --attach, claude gets it inlined, gemini gets it as a file in
-    its review workspace."""
+             prepared: Optional[providers.Prepared] = None,
+             backend: Optional[str] = None) -> AgentResult:
+    """One verdict call, read-only. `prepared` carries the document under
+    review (the plan, or a patch in verify) the way the provider takes it."""
+    backend = backend or cfg.reviewer
     if cfg.dry_run:
-        log(f"DRY-RUN reviewer {cfg.reviewer} (mode=plan, "
+        log(f"DRY-RUN reviewer {backend} (mode=plan, "
             f"resume={'yes' if session else 'no'}, "
             f"attach={cfg.plan_path.name})")
         return AgentResult(
@@ -996,19 +989,128 @@ def reviewer(prompt: str, cfg: Config, session: Optional[str],
                   '"options":["free","pro-only"],"recommendation":"free"}],'
                   '"summary":"dry-run"}'),
             session_id="dry-run")
-    if cfg.reviewer == "gemini":
-        g = cfg.gemini
-        if g is None:
-            raise OrchestratorError("the Gemini reviewer was not prepared for this run")
-        return g.review(prompt, session, attach)
-    if cfg.reviewer == "claude":
-        body = (prompt + "\n\n=== ATTACHED DOCUMENT ===\n"
-                + (attach or cfg.plan_path).read_text(encoding="utf-8")
-                + "\n=== END DOCUMENT ===")
-        return call_claude(body, cwd=cfg.repo, cfg=cfg, session_id=session,
-                           permission_mode="plan")
-    return call_zcode(prompt, cwd=cfg.repo, cfg=cfg,
-                      attach=attach or cfg.plan_path, session_id=session)
+    return backends(cfg).get(backend).read(prompt, session=session, prepared=prepared,
+                                           schema=VERDICT_SCHEMA)
+
+
+JSON_ONLY_NOTE = (
+    "\n\nIMPORTANT: your PREVIOUS reply was not valid JSON. Respond "
+    "with ONLY the raw JSON object - no markdown fences, no prose "
+    "before or after, every string properly escaped.")
+
+
+@dataclass
+class ReviewAnswer:
+    result: AgentResult
+    verdict: Optional["Verdict"]      # None: the call failed, see `failed`
+    session: Optional[str]
+    failed: str = ""
+
+
+def ask_reviewer(cfg: Config, report: "RunReport", usage_by_agent: dict, *, settled: dict,
+                 session: Optional[str], label: str,
+                 prior_objections: Optional[list] = None) -> ReviewAnswer:
+    """One review round of the plan, for the stepped and the looping review.
+
+    An unparseable reply is a REVIEWER-side failure, not a plan defect: it is
+    re-asked with a stricter instruction instead of burning an iteration on a
+    meaningless "not valid JSON" objection.
+
+    A usage limit hands the round to the next provider of the user's priority
+    order, when the reviewer came from it (selection.py). The replacement
+    never saw the earlier rounds: it gets a prompt built from scratch, in a
+    fresh session, with the objections it should check.
+    """
+    choice = cfg.reviewer_choice
+    chained = cfg.strategy == "chained"
+    taken_over = bool(choice and choice.switched)
+    while True:
+        p = backends(cfg).get(cfg.reviewer)
+        prep = p.prepare(attach=cfg.plan_path)
+        carry = (prior_objections
+                 if taken_over or (chained and session is None) else None)
+        prompt = build_review_prompt(cfg.plan_path.name, cfg.review_rules, cfg.brief_text,
+                                     settled, doc_ref=prep.ref(cfg.plan_path),
+                                     prior_objections=carry)
+        failed, verdict = "", None
+        for attempt in range(cfg.review_parse_retries + 1):
+            if attempt:
+                log(f"{label}: reviewer reply was not valid JSON - re-asking "
+                    f"with stricter instruction (parse retry {attempt}/"
+                    f"{cfg.review_parse_retries})")
+            review = reviewer(prompt + (JSON_ONLY_NOTE if attempt else ""), cfg,
+                              session if chained else None, prep)
+            providers.add_usage(usage_by_agent, review.usage, cfg.reviewer)
+            if not review.ok:
+                failed = "reviewer retry failed" if attempt else "reviewer call failed"
+                verdict = None
+                break
+            p.note_model(report, review, "reviewer")
+            if chained and review.session_id:
+                session = review.session_id
+            verdict = parse_verdict(review.text)
+            if verdict.raw_ok:
+                break
+        if verdict is not None:
+            # a repository checked out under another name (workspaces.py)
+            names = p.checkout_names()
+            verdict.repos_touched = [names.get(n, n) for n in verdict.repos_touched]
+            return ReviewAnswer(review, verdict, session)
+        if not (review.rate_limited and choice and choice.source == "priority"
+                and cfg.reviewer_priority):
+            return ReviewAnswer(review, None, session, failed)
+        spent = cfg.reviewer
+        moved = selection.fail_over("reviewer", choice, order=cfg.reviewer_priority,
+                                    excluded=cfg.drafter, checks=cfg.hook_checks,
+                                    reset_at=review.reset_at)
+        report.warnings += [w for w in choice.warnings if w not in report.warnings]
+        if not moved:
+            save_reviewer(cfg)
+            review.stderr = ("every reviewer in the priority order is at its usage limit: "
+                             f"{selection.limits_text(choice.exhausted)}. {review.stderr}")
+            return ReviewAnswer(review, None, session, failed)
+        backends(cfg).close(spent, report, "replaced")
+        cfg.reviewer = report.reviewer = choice.name
+        session, taken_over = None, True
+        save_reviewer(cfg)
+        backends(cfg).get(cfg.reviewer).ready(report)
+
+
+def reviewer_state(cfg: Config) -> dict:
+    """The review-state.json fields that say who reviews, and why."""
+    c = cfg.reviewer_choice
+    state = {"reviewer": cfg.reviewer}
+    if c is not None:
+        state.update(reviewer_source=c.source, exhausted_reviewers=list(c.exhausted),
+                     reviewer_history=list(c.history))
+    return state
+
+
+def save_reviewer(cfg: Config, **fields) -> None:
+    """Record the reviewer in review-state.json, keeping what else is there:
+    from the first moment on, a re-run finds the same reviewer."""
+    if cfg.dry_run:
+        return
+    prior = pipeline_roles.load_review_state(cfg.history_dir) or {}
+    pipeline_roles.save_review_state(cfg.history_dir, {
+        **prior, "plan": str(cfg.plan_path), "drafter": cfg.drafter,
+        **reviewer_state(cfg), **fields})
+
+
+def begin_review(cfg: Config) -> dict:
+    """The state this review continues from. One that is over leaves only its
+    sessions behind; the new one is recorded before anything is spent."""
+    prior = pipeline_roles.load_review_state(cfg.history_dir) or {}
+    if prior and not selection.review_in_progress(prior):
+        prior = {k: prior[k] for k in ("drafter", "drafter_session_id", "reviewer_session_id")
+                 if k in prior}
+        if not cfg.dry_run:
+            pipeline_roles.save_review_state(cfg.history_dir, prior)
+    if prior.get("drafter") not in (None, cfg.drafter):
+        prior["drafter_session_id"] = None     # another CLI's session means nothing here
+    fields = {} if prior.get("status") else {"status": "in-review", "round": 0}
+    save_reviewer(cfg, drafter_session_id=prior.get("drafter_session_id"), **fields)
+    return prior
 
 
 @dataclass
@@ -1044,12 +1146,17 @@ class RunReport:
     plan_commit: Optional[str] = None
     warnings: list = field(default_factory=list)
     delegate_run_id: Optional[str] = None   # --implementer glm: the delegate run
-    gemini: dict = field(default_factory=dict)   # --reviewer gemini: agy version, model, quota, denials
+    gemini: dict = field(default_factory=dict)   # agy version, model, quota, denials
+    # When the run needs a provider named (exit 9), or found none
+    provider_choice_role: str = ""                # "reviewer" | "auditor"
+    provider_candidates: list = field(default_factory=list)
+    providers_checked: dict = field(default_factory=dict)   # {name: {installed, signed_in, reason}}
+    preflight_needed: list = field(default_factory=list)    # providers with no current preflight
     stage: str = "review"
     drafter: str = "claude"
-    reviewer: str = "gemini"
+    reviewer: str = ""
     implementer: str = "claude"
-    auditor: str = "gemini"
+    auditor: str = ""
     conductor_brief: dict = field(default_factory=dict)
     audit_phase: str = ""
     audit_findings_file: str = ""
@@ -1259,14 +1366,10 @@ def log_usage_estimate(cfg: Config, implement: bool) -> None:
     claude-side run; refine as usage data accumulates.
     """
     n = cfg.max_iterations
-    if cfg.reviewer == "gemini":
-        log(f"usage ESTIMATE for up to {n} review cycle(s): gemini - Antigravity "
-            "quota points, not tokens (recorded per call); "
-            f"claude ~{n * 15_000:,} in / ~{n * 1_500:,} out (rough)")
-    else:
-        log(f"usage ESTIMATE for up to {n} review cycle(s): "
-            f"zcode ~{n * 13_000:,} in / ~{n * 1_000:,} out (measured basis); "
-            f"claude ~{n * 15_000:,} in / ~{n * 1_500:,} out (rough)")
+    roles = {name: backends(cfg).get(name) for name in (cfg.reviewer, cfg.drafter)}
+    log(f"usage ESTIMATE for up to {n} review cycle(s): "
+        + "; ".join(p.estimate("reviewer" if name == cfg.reviewer else "drafter", n)
+                    for name, p in roles.items()))
     if cfg.fork_session_id:
         log("note: revise calls fork this conversation (full context sent once, "
             "then incremental resumes) - claude-side input scales with that "
@@ -1276,11 +1379,9 @@ def log_usage_estimate(cfg: Config, implement: bool) -> None:
         log("note: --implement is the budget-dominating pass on 5h/weekly coding "
             "plans (agentic, multi-turn, edits files) and is NOT included in the "
             "estimate above")
-    if cfg.reviewer == "gemini":
-        log("gemini reviewer: billed to the Antigravity quota, not to tokens - a "
-            "one-step call measured 1.2-1.8 points of the weekly bucket on a Free "
-            "account (2026-12-06). Points per call are recorded in "
-            f"{cfg.history_dir}/usage.jsonl")
+    for p in roles.values():
+        if p.estimate_note():
+            log(p.estimate_note())
 
 
 def recorded_reviewer_session(history_dir: Path, pattern: str, backend: str) -> tuple:
@@ -1305,18 +1406,31 @@ def recorded_reviewer_session(history_dir: Path, pattern: str, backend: str) -> 
     return None, ""
 
 
+def pending_objections(cfg: Config, state: dict) -> list:
+    """What the last finished round of a review in progress objected to:
+    from review-state.json, or failing that its newest iteration record."""
+    if not selection.review_in_progress(state):
+        return []
+    if state.get("pending_objections"):
+        return list(state["pending_objections"])
+    if not state.get("round"):
+        return []
+    for p in sorted(cfg.history_dir.glob("review-iter-*.json"), reverse=True):
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            return list(rec.get("blocking") or []) + list(rec.get("minor") or [])
+        except (OSError, ValueError, AttributeError):
+            continue
+    return []
+
+
 def run_loop(cfg: Config, implement: bool, report: RunReport) -> int:
-    usage_by_agent: dict = {"claude": {}, "zcode": {}, "gemini": {}}
+    usage_by_agent = providers.new_usage()
     report.usage = usage_by_agent
     if not cfg.dry_run:
         cfg.history_dir.mkdir(parents=True, exist_ok=True)
     drafter_session: Optional[str] = None   # the loop's OWN session (fork or chained)
     reviewer_session: Optional[str] = None
-
-    def accumulate(usage: dict, agent: str) -> None:
-        for k, v in usage.items():
-            if isinstance(v, (int, float)):
-                usage_by_agent[agent][k] = usage_by_agent[agent].get(k, 0) + v
 
     # Authoritative human decisions: question -> answer. CUMULATIVE across
     # blocked-on-human rounds: earlier answers persist in the history dir and
@@ -1366,7 +1480,9 @@ def run_loop(cfg: Config, implement: bool, report: RunReport) -> int:
     # too (blocked-on-human / rate-limit / interrupted re-runs), so prior
     # rounds' context is kept instead of re-reviewing from scratch and
     # re-spending those tokens.
-    if cfg.strategy == "chained" and not cfg.dry_run:
+    prior_state = begin_review(cfg)
+    prior_objections = pending_objections(cfg, prior_state)
+    if cfg.strategy == "chained" and not cfg.dry_run and not cfg.reviewer_choice.switched:
         sid, recorded_in = recorded_reviewer_session(
             cfg.history_dir, "review-iter-*.json", cfg.reviewer)
         if sid:
@@ -1381,50 +1497,16 @@ def run_loop(cfg: Config, implement: bool, report: RunReport) -> int:
         iterations_used = i
         report.iterations_used = i   # early returns (blocked-on-human, errors) keep the count
         log(f"iteration {i}/{cfg.max_iterations}: reviewer ({cfg.reviewer}) examining {cfg.plan_path.name}")
-        # The gemini reviewer reads the plan from its workspace: a fresh copy
-        # each round, since the drafter revises the file in place between them.
-        plan_ref = (cfg.gemini.place(cfg.plan_path)
-                    if cfg.reviewer == "gemini" and cfg.gemini is not None else None)
-        review = reviewer(build_review_prompt(cfg.plan_path.name, cfg.review_rules,
-                                              cfg.brief_text, settled, doc_ref=plan_ref),
-                          cfg,
-                          reviewer_session if cfg.strategy == "chained" else None)
-        if not review.ok:
-            record_failure(review, "reviewer call failed", cfg, report)
+        answer = ask_reviewer(cfg, report, usage_by_agent, settled=settled,
+                              session=reviewer_session, label=f"iteration {i}",
+                              prior_objections=prior_objections)
+        review, verdict = answer.result, answer.verdict
+        if verdict is None:
+            record_failure(review, answer.failed, cfg, report)
             return EXIT_ERROR
-        accumulate(review.usage, usage_key(cfg.reviewer))
-        if cfg.reviewer == "glm":
-            note_reviewer_model(report, review.session_id)
-        elif cfg.reviewer == "claude" and review.model and "reviewer" not in report.agent_models:
-            report.agent_models["reviewer"] = f"claude (model: {review.model})"
-            log(f"reviewer model: {review.model}")
-        if cfg.strategy == "chained":
-            reviewer_session = review.session_id
-        verdict = parse_verdict(review.text)
-        # An unparseable review is a REVIEWER-side failure, not a plan defect:
-        # re-ask with a stricter JSON-only instruction instead of burning an
-        # iteration on a meaningless "not valid JSON" objection.
-        for attempt in range(1, cfg.review_parse_retries + 1):
-            if verdict.raw_ok:
-                break
-            log(f"iteration {i}: reviewer reply was not valid JSON - re-asking "
-                f"with stricter instruction (parse retry {attempt}/"
-                f"{cfg.review_parse_retries})")
-            retry_prompt = build_review_prompt(
-                cfg.plan_path.name, cfg.review_rules, cfg.brief_text, settled,
-                doc_ref=plan_ref) + (
-                "\n\nIMPORTANT: your PREVIOUS reply was not valid JSON. Respond "
-                "with ONLY the raw JSON object - no markdown fences, no prose "
-                "before or after, every string properly escaped.")
-            review = reviewer(retry_prompt, cfg,
-                              reviewer_session if cfg.strategy == "chained" else None)
-            if not review.ok:
-                record_failure(review, "reviewer retry failed", cfg, report)
-                return EXIT_ERROR
-            accumulate(review.usage, usage_key(cfg.reviewer))
-            if cfg.strategy == "chained":
-                reviewer_session = review.session_id
-            verdict = parse_verdict(review.text)
+        reviewer_session = answer.session
+        cfg.reviewer_choice.switched = False       # it has a session of its own now
+        prior_objections = verdict.blocking + verdict.minor
         if not cfg.dry_run:
             (cfg.history_dir / f"review-iter-{i:02d}.json").write_text(
                 json.dumps({"verdict": verdict.approve, "raw_ok": verdict.raw_ok,
@@ -1468,6 +1550,9 @@ def run_loop(cfg: Config, implement: bool, report: RunReport) -> int:
                 report.open_questions_file = str(oq_path)
                 report.outcome = "blocked-on-human"
                 report.open_questions = fresh
+                save_reviewer(cfg, status="blocked-on-human", round=i,
+                              reviewer_session_id=reviewer_session,
+                              pending_objections=prior_objections)
                 log(f"BLOCKED ON HUMAN: {len(fresh)} product/direction question(s) "
                     f"written to {oq_path}. The interactive session collects answers, "
                     f"then re-runs with --decisions {oq_path}")
@@ -1530,7 +1615,7 @@ def run_loop(cfg: Config, implement: bool, report: RunReport) -> int:
         if not revised.ok or not revised.text.strip():
             record_failure(revised, "drafter revise failed", cfg, report)
             return EXIT_ERROR
-        accumulate(revised.usage, "claude")
+        providers.add_usage(usage_by_agent, revised.usage, cfg.drafter)
         new_text = revised.text.strip()
         # Truncation gate: an output turn that came back a fraction of the
         # plan's size lost content, it did not revise the plan. Re-ask once
@@ -1547,7 +1632,7 @@ def run_loop(cfg: Config, implement: bool, report: RunReport) -> int:
             if not revised.ok or not revised.text.strip():
                 record_failure(revised, "drafter revise retry failed", cfg, report)
                 return EXIT_ERROR
-            accumulate(revised.usage, "claude")
+            providers.add_usage(usage_by_agent, revised.usage, cfg.drafter)
             new_text = revised.text.strip()
             gate = (check_revision_preserves_content(plan_text, new_text)
                     if not cfg.dry_run else RevisionGate(False))
@@ -1603,12 +1688,13 @@ def run_loop(cfg: Config, implement: bool, report: RunReport) -> int:
         pipeline_roles.save_review_state(cfg.history_dir, {
             "plan": str(cfg.plan_path),
             "drafter": cfg.drafter,
-            "reviewer": cfg.reviewer,
+            **reviewer_state(cfg),
             "round": iterations_used,
             "drafter_session_id": drafter_session,
             "reviewer_session_id": reviewer_session,
             "repos_touched": list(verdict.repos_touched) if verdict else [],
             "status": outcome,
+            **({} if consensus else {"pending_objections": prior_objections}),
         })
 
     if not consensus:
@@ -1632,81 +1718,11 @@ def run_loop(cfg: Config, implement: bool, report: RunReport) -> int:
         report.repos_touched = [str(t) for t in targets]
         log(f"implement targets (chosen by the agents): "
             f"{', '.join(t.name for t in targets)}")
-        if cfg.dry_run:
-            for t in targets:
-                log(f"DRY-RUN implement pass for {t} (claude --permission-mode acceptEdits)")
-        else:
-            # Check ALL branches before any pass runs: a partial implementation
-            # because one repo sat on main is worse than a clean block.
-            blocked = [(t, _git_branch(t)) for t in targets
-                       if _git_branch(t) in ("main", "master")]
-            if blocked:
-                for t, b in blocked:
-                    log(f"implement BLOCKED: {t} is on '{b}'. "
-                        "Create a feature branch (git -C <repo> checkout -b agent/plan-impl) "
-                        "and re-run; nothing has been edited.")
-                report.outcome = "blocked-on-branch"
-                report.implement_refused = True
-                report.branch_blocked_repos = [str(t) for t, _ in blocked]
-                return EXIT_BLOCKED_ON_BRANCH
-            if cfg.implementer == "gemini":
-                rc = pipeline_stages._gemini_implement(
-                    sys.modules[__name__], cfg, report, targets, usage_by_agent)
-                if rc != EXIT_CONSENSUS:
-                    return rc
-                report.outcome = "consensus"
-            elif cfg.implementer == "glm":
-                # Section 5: GLM implements in delegate worktrees; the usage
-                # pre-check and --on-limit return apply inside the runner.
-                log("implement pass: GLM (zcode) is implementing in delegate "
-                    "worktrees; the caller's tree stays untouched until "
-                    "verify applies the diff")
-                report.implement_attempted = True
-                how = delegate_implement(cfg, report, targets)
-                if how != "ok":
-                    return EXIT_ERROR
-                drun = load_delegate_run(cfg.history_dir) or {}
-                pipeline_roles.save_impl_state(cfg.history_dir, {
-                    "implementer": "glm", "drafter": cfg.drafter,
-                    "plan_reviewer": cfg.reviewer,
-                    "model_served": drun.get("model_served"),
-                    "session_id": drun.get("run_id"),
-                    "delegate_run_id": drun.get("run_id"),
-                    "mode": "worktree", "repos": drun.get("repos") or [],
-                    "plan_sha256": report.plan_sha256, "outcome": "done",
-                })
-                log("delegate implement finished; review happens in the "
-                    "verify stage (--verify --implementer glm)")
-            else:
-                last_impl_sid = None
-                for target_repo in targets:
-                    branch = _git_branch(target_repo)
-                    if branch is None:
-                        log(f"note: {target_repo} is not a git repo (or git unavailable); "
-                            "branch guard skipped")
-                    log(f"implement pass: claude is editing {target_repo} on branch "
-                        f"'{branch}' (acceptEdits, changes stay UNCOMMITTED)")
-                    report.implement_attempted = True
-                    impl = call_claude(build_implement_prompt(cfg.plan_path, target_repo, targets),
-                                       cwd=target_repo, cfg=cfg,
-                                       session_id=None, permission_mode="acceptEdits")
-                    accumulate(impl.usage, "claude")
-                    if not impl.ok:
-                        record_failure(impl, f"implement pass failed for {target_repo}", cfg, report)
-                        return EXIT_ERROR
-                    last_impl_sid = impl.session_id or last_impl_sid
-                    log(f"implement pass finished for {target_repo} "
-                        f"({len(impl.text)} chars of commentary); review with git diff and commit yourself")
-                pipeline_roles.save_impl_state(cfg.history_dir, {
-                    "implementer": "claude", "drafter": cfg.drafter,
-                    "plan_reviewer": cfg.reviewer,
-                    "session_id": last_impl_sid, "mode": "working-tree",
-                    "repos": [{"repo": str(Path(t).resolve()), "branch": _git_branch(t),
-                               "worktree": None, "base": None} for t in targets],
-                    "plan_sha256": report.plan_sha256, "outcome": "done",
-                })
-                log("git steps are intentionally NOT automated; per repo:")
-                log('  git add -A && git commit -m "implement plan (dual-agent consensus)"')
+        rc = pipeline_stages.implement_targets(
+            sys.modules[__name__], cfg, report, targets, usage_by_agent)
+        if rc != EXIT_CONSENSUS:
+            return rc
+        report.outcome = "consensus"
     return EXIT_CONSENSUS
 
 
@@ -1767,6 +1783,43 @@ def save_countersign_config(data: dict) -> None:
     cfg_dir = Path.home() / ".countersign"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     (cfg_dir / "config.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def save_reviewer_setting(key: str, value) -> int:
+    """--set-reviewer / --set-reviewer-priority: validate, write to
+    ~/.countersign/config.json, say what shadows what. No model usage."""
+    path = Path.home() / ".countersign" / "config.json"
+    if path.exists():
+        try:
+            readable = isinstance(json.loads(path.read_text(encoding="utf-8")), dict)
+        except (OSError, ValueError):
+            readable = False
+        if not readable:
+            raise OrchestratorError(f"{path} is not readable JSON - fix or delete it first "
+                                    "(saving now would drop what is in it)")
+    data = load_countersign_config()
+    section = data.get("countersign")
+    if not isinstance(section, dict):
+        section = data["countersign"] = {}
+    section[key] = value
+    try:
+        save_countersign_config(data)
+    except OSError as e:
+        raise OrchestratorError(
+            f"could not write {path}: {e.strerror}. {providers.HOST_SANDBOX_ADVICE}"
+            if e.errno in (errno.EACCES, errno.EROFS, errno.EPERM) else
+            f"could not write {path}: {e}")
+    warnings = []
+    if section.get("reviewer") and section.get("reviewer_priority"):
+        warnings.append(
+            f"countersign.reviewer ({section['reviewer']}) is set and takes precedence: the "
+            "priority order is not used for reviews until it is removed from the file")
+        log(f"WARNING: {warnings[0]}")
+    log(f"saved countersign.{key} = {json.dumps(value)} in {path}")
+    print(json.dumps({"outcome": "settings-saved", "key": key, "value": value,
+                      "config": str(path), "warnings": warnings}, separators=(",", ":")),
+          flush=True)
+    return EXIT_CONSENSUS
 
 
 def _config_project_members(entry: dict) -> list[Path]:
@@ -2040,34 +2093,33 @@ def _merge_batch_verdicts(verdicts: list[Verdict]) -> Verdict:
     return merged
 
 
-def review_verify_diff(cfg: Config, prompt: str, per_repo: list[dict],
-                       history_dir: Path, round_no: int, session: Optional[str],
-                       review_parse_retries: int,
-                       reviewer_backend: str = "glm") -> tuple[Verdict, Optional[str],
-                                                                list[dict], Optional[str]]:
-    """One review round over the combined diff; above the attach cap, review
-    per-file patches in batches and merge the verdicts. Returns the verdict,
-    the last reviewer sessionId (for chaining), the reviewer's usage entries,
-    and the model the CLI reported (claude reviewer).
+@dataclass
+class DiffReview:
+    verdict: Verdict
+    session: Optional[str]
+    usages: list
+    result: Optional[AgentResult] = None     # the last call; not ok: the round failed
 
-    The zcode reviewer gets the patch as an --attach file; the claude
-    reviewer (--verify-reviewer claude, section 5) has no attach mechanism,
-    so the patch text is inlined into its prompt; the gemini reviewer gets it
-    as a file in its review workspace, named in the prompt."""
-    def call_review(p: str, patch: Path, sess: Optional[str]) -> AgentResult:
-        if reviewer_backend == "claude":
-            body = (p + "\n\n=== ATTACHED DIFF (git diff) ===\n"
-                    + patch.read_text(encoding="utf-8")
-                    + "\n=== END DIFF ===")
-            return call_claude(body, cwd=cfg.repo, cfg=cfg, session_id=sess,
-                               permission_mode="plan")
-        if reviewer_backend == "gemini" and cfg.gemini is not None:
-            ref = cfg.gemini.place(patch)
-            return reviewer(
-                p + f"\n\nThe git diff under review is the file {ref} in this "
-                    "workspace: read all of it before reviewing.",
-                cfg, sess, attach=patch)
-        return reviewer(p, cfg, sess, attach=patch)
+
+def review_verify_diff(cfg: Config, build_prompt, per_repo: list[dict],
+                       history_dir: Path, round_no: int, session: Optional[str],
+                       review_parse_retries: int, backend: str) -> DiffReview:
+    """One review round over the combined diff; above the attach cap, review
+    per-file patches in batches and merge the verdicts.
+
+    `build_prompt(doc_ref)` makes the review prompt; doc_ref names the intent
+    document for a provider that reads it as a file. The patch goes the way
+    the provider takes documents: attached, inlined, or a file named in the
+    prompt."""
+    p = backends(cfg).get(backend)
+
+    def call_review(extra: str, patch: Path, sess: Optional[str]) -> AgentResult:
+        prep = p.prepare([cfg.plan_path], attach=patch, attach_label="DIFF (git diff)")
+        prompt = build_prompt(prep.ref(cfg.plan_path)) + extra
+        if prep.ref(patch):
+            prompt += (f"\n\nThe git diff under review is the file {prep.ref(patch)} in this "
+                       "workspace: read all of it before reviewing.")
+        return reviewer(prompt, cfg, sess, prep, backend=backend)
 
     combined = combine_diffs(per_repo)
     batches: list[tuple[str, Path]] = []
@@ -2087,35 +2139,24 @@ def review_verify_diff(cfg: Config, prompt: str, per_repo: list[dict],
             batches.append((note, patch))
     verdicts: list[Verdict] = []
     usages: list[dict] = []
-    session_id: Optional[str] = session
-    model: Optional[str] = None
+    v: Optional[AgentResult] = None
     for note, patch in batches:
-        v = call_review(prompt + note, patch, session_id)
-        if not v.ok:
-            return (Verdict(approve=False, raw_ok=False, blocking=[], minor=[],
-                            open_questions=[], fyi_notes=[], strengths=[],
-                            repos_touched=[], summary="reviewer call failed",
-                            raw=""), None, usages, model)
-        session_id = v.session_id
-        usages.append(v.usage)
-        model = model or v.model
-        verdicts.append(parse_verdict(v.text))
-        for attempt in range(1, review_parse_retries + 1):
-            if verdicts[-1].raw_ok:
-                break
-            log(f"verify round {round_no}: reviewer reply was not valid JSON - "
-                f"re-asking (parse retry {attempt}/{review_parse_retries})")
-            v = call_review(prompt + note +
-                            "\n\nIMPORTANT: your PREVIOUS reply was not valid JSON. "
-                            "Respond with ONLY the raw JSON object.", patch,
-                            session_id)
-            if not v.ok:
-                return verdicts[-1], session_id, usages, model
-            session_id = v.session_id
+        for attempt in range(review_parse_retries + 1):
+            if attempt:
+                log(f"verify round {round_no}: reviewer reply was not valid JSON - "
+                    f"re-asking (parse retry {attempt}/{review_parse_retries})")
+            v = call_review(note + (JSON_ONLY_NOTE if attempt else ""), patch, session)
             usages.append(v.usage)
-            model = model or v.model
-            verdicts[-1] = parse_verdict(v.text)
-    return _merge_batch_verdicts(verdicts), session_id, usages, model
+            if not v.ok:
+                return DiffReview(_merge_batch_verdicts(verdicts or [parse_verdict("")]),
+                                  session, usages, v)
+            p.note_model(cfg.report, v, "reviewer")
+            session = v.session_id
+            verdict = parse_verdict(v.text)
+            if verdict.raw_ok:
+                break
+        verdicts.append(verdict)
+    return DiffReview(_merge_batch_verdicts(verdicts), session, usages, v)
 
 
 def run_verify(cfg: Config, report: RunReport) -> int:
@@ -2124,15 +2165,10 @@ def run_verify(cfg: Config, report: RunReport) -> int:
     between rounds, and commit on a clean review. Blocking objections gate
     the loop; minors are recorded and ride into the commit message."""
     report.verify_mode = True
-    usage_by_agent: dict = {"claude": {}, "zcode": {}, "gemini": {}}
+    usage_by_agent = providers.new_usage()
     report.usage = usage_by_agent
     if not cfg.dry_run:
         cfg.history_dir.mkdir(parents=True, exist_ok=True)
-
-    def accumulate(usage: dict, agent: str) -> None:
-        for k, v in usage.items():
-            if isinstance(v, (int, float)):
-                usage_by_agent[agent][k] = usage_by_agent[agent].get(k, 0) + v
 
     settled: dict = load_settled_state(cfg.history_dir) if not cfg.dry_run else {}
     if cfg.decisions_file:
@@ -2180,9 +2216,6 @@ def run_verify(cfg: Config, report: RunReport) -> int:
     if verify_backend != "glm":
         log(f"verify reviewer: {verify_backend} (read-only headless call; implementer "
             f"was {cfg.implementer})")
-        if same_model_family(cfg.implementer, verify_backend):
-            log("WARNING: the same model family implements and reviews - the "
-                "point of the loop is a second opinion")
 
     # Per-stage reviewer seeding (Resolved decision 2): verify resumes its OWN
     # stage's sessions, never the consensus stage's review-iter-* ones.
@@ -2226,25 +2259,18 @@ def run_verify(cfg: Config, report: RunReport) -> int:
         if not cfg.dry_run:
             write_atomic(cfg.history_dir / f"verify-diff-v{i:02d}.patch",
                          combine_diffs(per_repo) + "\n")
-        intent_ref = (cfg.gemini.place(cfg.plan_path)
-                      if verify_backend == "gemini" and cfg.gemini is not None else None)
-        prompt = build_verify_review_prompt(cfg.plan_path.name, intent_text,
-                                            cfg.review_rules, settled, ledger,
-                                            doc_ref=intent_ref)
-        verdict, reviewer_session, reviewer_usages, reviewer_model = (
-            review_verify_diff(cfg, prompt, per_repo, cfg.history_dir, i,
-                               reviewer_session, cfg.review_parse_retries,
-                               reviewer_backend=verify_backend))
-        last_verdict = verdict
-        for u in reviewer_usages:
-            accumulate(u, usage_key(verify_backend))
-        if verify_backend == "glm":
-            note_reviewer_model(report, reviewer_session)
-        elif verify_backend == "claude":
-            if "reviewer" not in report.agent_models:
-                report.agent_models["reviewer"] = (
-                    f"claude (model: {reviewer_model})" if reviewer_model
-                    else "claude (model: account default)")
+        answer = review_verify_diff(
+            cfg, lambda ref: build_verify_review_prompt(
+                cfg.plan_path.name, intent_text, cfg.review_rules, settled, ledger, doc_ref=ref),
+            per_repo, cfg.history_dir, i, reviewer_session, cfg.review_parse_retries,
+            verify_backend)
+        verdict = last_verdict = answer.verdict
+        for u in answer.usages:
+            providers.add_usage(usage_by_agent, u, verify_backend)
+        if answer.result is not None and not answer.result.ok:
+            record_failure(answer.result, f"verify round {i}: reviewer call failed", cfg, report)
+            return EXIT_ERROR
+        reviewer_session = answer.session
         if not verdict.raw_ok:
             # Same safety property as plan mode, starker stakes here: an
             # unreadable review must never be the basis of a commit.
@@ -2325,7 +2351,8 @@ def run_verify(cfg: Config, report: RunReport) -> int:
             cfg.timeout * REVISE_TIMEOUT_MAX_MULTIPLE,
             int(cfg.timeout * max(1.0, combined_chars / REVISE_TIMEOUT_STEP_CHARS)))
         fork_this = False
-        if drafter_session is None and cfg.fork_session_id:
+        fixer = backends(cfg).get(cfg.drafter)
+        if drafter_session is None and cfg.fork_session_id and fixer.edits_in_place:
             fd = decide_fork_vs_fresh(
                 policy=cfg.fork_policy, fork_target=True,
                 explicit=cfg.fork_explicit, transcript=cfg.fork_transcript,
@@ -2336,14 +2363,21 @@ def run_verify(cfg: Config, report: RunReport) -> int:
             log(f"fork policy [{cfg.fork_policy}] verify fixer -> "
                 f"{'FORK' if fd.fork else 'FRESH'}: {fd.reason}")
             fork_this = fd.fork
-        fix = drafter(build_verify_fix_prompt(intent_text, objections_json,
-                                              [e["fix_summary"] for e in ledger]),
-                      cfg, drafter_session, "acceptEdits", fork=fork_this,
-                      timeout=fix_timeout)
+        fix_prompt = build_verify_fix_prompt(intent_text, objections_json,
+                                             [e["fix_summary"] for e in ledger])
+        if fixer.edits_in_place or cfg.dry_run:
+            fix = drafter(fix_prompt, cfg, drafter_session, "acceptEdits", fork=fork_this,
+                          timeout=fix_timeout)
+        else:
+            # Any other drafter works on copies; what it changed lands in the
+            # checkout as a patch, and the next round reviews it there.
+            fix = pipeline_stages.fix_in_isolation(
+                sys.modules[__name__], cfg, report, fixer, fix_prompt, repos,
+                session=drafter_session, timeout=fix_timeout)
         if not fix.ok or not fix.text.strip():
             record_failure(fix, "verify fixer failed", cfg, report)
             return EXIT_ERROR
-        accumulate(fix.usage, "claude")
+        providers.add_usage(usage_by_agent, fix.usage, cfg.drafter)
         fix_summary = fix.text.strip()[:2000]
         ledger.append({"round": i, "blocking": verdict.blocking,
                        "fix_summary": fix_summary})
@@ -2773,19 +2807,26 @@ def _git_branch(repo: Path) -> Optional[str]:
 # (design and measurements: docs/plans/gemini-reviewer.md)
 # --------------------------------------------------------------------------
 
-def gemini_repos(cfg: Config) -> list:
-    """The repositories the Gemini reviewer gets read-only checkouts of: the
-    linked repos, else the repo behind --repo, else none (the reviewer then
-    has only the document)."""
+def checkout_repos(cfg: Config) -> list:
+    """The repositories an isolated reader gets read-only checkouts of: the
+    linked repos, else the repo behind --repo, else none (it then has only
+    the document)."""
     if cfg.link_repos:
         return list(cfg.link_repos)
     root = _git_repo_root(cfg.repo)
     return [root] if root is not None else []
 
 
+def checkout_key(cfg: Config) -> list:
+    """What a review checkout is keyed by: the plan and its repositories."""
+    return [_git_identity(r) or str(r)
+            for r in (Path(r).resolve() for r in checkout_repos(cfg))] + [cfg.plan_path.stem]
+
+
 class GeminiReviewer:
-    """One run's Gemini reviewer: its review workspace, the resolved model,
-    and what the run observed (calls, quota points, denials).
+    """One run's read-only Gemini (reviewer, drafter or auditor): its review
+    workspace, the resolved model, and what the run observed (calls, quota
+    points, denials).
 
     Created once per run, after the zero-quota gates pass. A round is one
     call bracketed by snapshots of both checkouts: the guard is asserted on
@@ -2803,7 +2844,6 @@ class GeminiReviewer:
                        [_git_identity(r) or str(r) for r in self.repos]
                        + [cfg.plan_path.stem]))
         self.tool_log = tool_log or (cfg.history_dir / "agy-tool-calls.log")
-        self.schema: Optional[Path] = None
         self.env: Optional[agy_client.AgyEnv] = None
         self.report: Optional[RunReport] = None
         self.calls = 0
@@ -2852,7 +2892,7 @@ class GeminiReviewer:
         g.quota = g.env.quota
         g.warnings += g.env.warnings
         g.log_workspace_checks()
-        g.schema = g.ws.write_schema()
+        g.ws.write_schema()
         if g.env.failures:
             g.refuse()
         return g
@@ -2918,9 +2958,11 @@ class GeminiReviewer:
                 "here and no commands run.")
 
     def call(self, prompt: str, session: Optional[str] = None,
-             schema: Optional[Path] = None) -> agy_client.AgyResult:
+             schema: Optional[Path] = None,
+             timeout: Optional[int] = None) -> agy_client.AgyResult:
         """One `agy -p` round with everything around it. session is the
-        conversation to resume (None: fresh)."""
+        conversation to resume (None: fresh); schema the reply's (None: the
+        reply is text, as a revised plan is)."""
         cfg = self.cfg
         model = self.env.model.slug
         if not self.ws.is_locked():
@@ -2939,8 +2981,8 @@ class GeminiReviewer:
             before = self.ws.snapshot(self.repos, ignore=[cfg.history_dir])
             res = agy_client.call_agy(
                 prompt, cmd=cfg.agy_cmd, cwd=self.ws.root, model=model,
-                schema_path=schema or self.schema, conversation_id=conversation_id,
-                timeout=cfg.timeout)
+                schema_path=schema, conversation_id=conversation_id,
+                timeout=timeout or cfg.timeout)
             self.calls += 1
             moved = self.ws.changed(
                 before, self.ws.snapshot(self.repos, ignore=[cfg.history_dir]))
@@ -2954,7 +2996,7 @@ class GeminiReviewer:
                     + (f" (record: {saved})" if saved else ""))
             return res
 
-        retries = min(cfg.max_retries, GEMINI_MAX_RETRIES)
+        retries = min(cfg.max_retries, providers.GeminiProvider.max_rate_limit_retries)
         retry_cfg = replace(cfg, max_retries=retries)
         res = _invoke_with_retries(lambda: attempt(session), cfg=retry_cfg, label="gemini")
         if not res.ok and getattr(res, "session_lost", False) and session:
@@ -3029,20 +3071,20 @@ class GeminiReviewer:
                 log(f"note: could not write usage.jsonl: {e}")
 
     def review(self, prompt: str, session: Optional[str],
-               attach: Optional[Path] = None,
-               schema: Optional[Path] = None) -> AgentResult:
-        """A verdict (or structured read-only) round: the adapter's result as
-        the loop's AgentResult. `attach` is already a file in the workspace
-        and named in the prompt."""
-        res = self.call(prompt, session, schema=schema)
+               schema: Optional[Path] = None,
+               timeout: Optional[int] = None) -> AgentResult:
+        """A read-only round: the CLI's result as the engine's AgentResult.
+        The documents are already files in the workspace, named in the prompt."""
+        res = self.call(prompt, session, schema=schema, timeout=timeout)
         out = AgentResult(
             ok=res.ok, text=getattr(res, "text", ""), session_id=res.session_id,
             usage=getattr(res, "usage", {}), stderr=res.stderr,
             rate_limited=res.rate_limited, model=getattr(res, "model", None),
             tool_denials=getattr(res, "tool_denials", []),
-            retries=min(self.cfg.max_retries, GEMINI_MAX_RETRIES))
+            retries=min(self.cfg.max_retries, providers.GeminiProvider.max_rate_limit_retries))
         if out.rate_limited:
             out.quota_note = agy_client.quota_reset_note(self.quota)
+            out.reset_at = agy_client.quota_reset_at(self.quota)
         return out
 
     def finish(self, report: RunReport, outcome: str) -> None:
@@ -3052,7 +3094,7 @@ class GeminiReviewer:
             if w not in report.warnings:
                 report.warnings.append(w)
         terminal = ("consensus", "conductor-ended", "verify-clean",
-                    "audit-clean", "audit-verified", "implement-done")
+                    "audit-clean", "audit-verified", "implement-done", "replaced")
         # A workspace is only worth keeping for a conversation that can be
         # resumed, and none can be without an id the run received.
         resumable = bool(self.conversations) and outcome not in terminal
@@ -3190,153 +3232,262 @@ def gemini_preflight(cfg: Config, report: RunReport, probe: Path) -> list:
     return failures
 
 
-def preflight(cfg: Config, report: RunReport) -> int:
-    """Live environment checks. Costs two tiny claude calls, one tiny zcode
-    call and - when the Gemini reviewer is selected - one tiny agy call.
+def _safe(fn, *args, **kwargs) -> AgentResult:
+    """A launch failure must fail one check, not abort the whole report."""
+    try:
+        return fn(*args, **kwargs)
+    except OrchestratorError as e:
+        return AgentResult(ok=False, stderr=str(e))
 
-    Resolves the open review questions empirically instead of by assumption:
-    whether claude's launcher (.exe or .cmd shim) actually launches via subprocess,
-    whether stdin prompt delivery works (including a ~10 KB payload), and whether
-    the JSON output really carries the fields the loop depends on. The Gemini
-    side adds the zero-quota gates of gemini_preflight plus its one live probe.
-    """
-    failures = []
-    uses_zcode = cfg.reviewer == "glm" or cfg.verify_reviewer == "glm"
-    uses_gemini = cfg.reviewer == "gemini" or cfg.verify_reviewer == "gemini"
 
-    def safe(fn, *fn_args, **fn_kwargs) -> AgentResult:
-        # Launch failures must fail one check, not abort the whole report.
+def claude_preflight(cfg: Config, report: RunReport, probe: Path) -> list:
+    """Whether claude's launcher (.exe or .cmd shim) launches via subprocess,
+    whether stdin prompt delivery works (including a ~10 KB payload), and
+    whether the JSON output carries the fields the loop depends on. Two tiny
+    calls."""
+    failures: list = []
+    probe_cwd = probe
+    log(f"preflight: claude CLI (launcher, stdin, JSON shape; probes in {probe})")
+    ver_ok = False
+    try:
+        ver = _run(cfg.claude_cmd + ["--version"], timeout=60, cwd=probe_cwd, env_extra={})
+        ver_ok = ver.returncode == 0
+        log(f"  --version rc={ver.returncode}: {(ver.stdout or ver.stderr).strip()[:100]}")
+    except OrchestratorError as e:
+        log(f"  --version failed to launch: {e}")
+    if not ver_ok:
+        failures.append("claude launcher")
+
+    small_err = ""
+    try:
+        small_proc = _run(cfg.claude_cmd + ["-p", "--output-format", "json"],
+                          timeout=cfg.timeout, cwd=probe_cwd, env_extra={},
+                          stdin_text="Reply with exactly the word OK and nothing else.")
+        small_ok = small_proc.returncode == 0
+    except OrchestratorError as e:
+        small_ok, small_proc, small_err = False, None, str(e)
+    if small_ok:
         try:
-            return fn(*fn_args, **fn_kwargs)
-        except OrchestratorError as e:
-            return AgentResult(ok=False, stderr=str(e))
+            data = json.loads(small_proc.stdout)
+        except ValueError:
+            data = {}
+        text = str(data.get("result", "")).strip()
+        sid = data.get("session_id")
+        model = data.get("model") or next(
+            (str(v) for k, v in data.items()
+             if "model" in k.lower() and isinstance(v, str) and v), None)
+        if not model:
+            for sf in (Path.home() / ".claude" / "settings.json",
+                       Path.home() / ".claude" / "settings.local.json"):
+                try:
+                    mv = json.loads(sf.read_text(encoding="utf-8")).get("model")
+                except (OSError, ValueError):
+                    continue
+                if mv:
+                    model = f"{mv} (default from {sf.name})"
+                    break
+        if text and sid:
+            log(f"  small stdin prompt OK (result={text[:30]!r}, session_id=present)")
+            report.agent_models["claude"] = (
+                f"claude (model: {model})" if model else
+                "claude (model: account default; pin with --model in settings)")
+            log(f"  {report.agent_models['claude']}")
+        else:
+            failures.append("claude json shape (result/session_id)")
+            log(f"  small stdin prompt OK but JSON shape unexpected "
+                f"(keys: {', '.join(data.keys()) or 'none'})")
+    else:
+        failures.append("claude small stdin prompt (not logged in? try: claude)")
+        report.error = small_err or f"{small_proc.stderr}\n{small_proc.stdout}".strip()[:600]
+        log(f"  small stdin prompt FAILED: {report.error[:200]}")
+
+    big_payload = "lorem ipsum dolor sit amet " * 380  # ~10 KB
+    big = _safe(call_claude,
+        "The text between the markers is padding, provided only for its size. "
+        "Reply with exactly: BIG OK\n"
+        f"<<<{big_payload}>>>",
+        cwd=probe_cwd, cfg=cfg, permission_mode="plan")
+    if big.ok and big.text.strip():
+        log(f"  10KB stdin prompt OK (result={big.text.strip()[:30]!r})")
+    else:
+        failures.append("claude 10KB stdin prompt")
+        report.error = report.error or big.stderr[:600]
+        log(f"  10KB stdin prompt FAILED: {big.stderr[:200]}")
+    return failures
+
+
+def zcode_preflight(cfg: Config, report: RunReport, probe: Path) -> list:
+    """The ZCode CLI answers headlessly and returns a session. One tiny call."""
+    failures: list = []
+    probe_cwd = probe
+    log("preflight: zcode CLI")
+    if not cfg.api_key:
+        # ZCode 0.16.9+ ignores ZCODE_API_KEY; auth comes from `zcode
+        # login`. Informational only - the probe below decides.
+        log("  note: no ZCODE_API_KEY / desktop-app key found; "
+            "relying on `zcode login` state")
+    z = _safe(call_zcode, "Reply with exactly the word OK and nothing else.",
+             cwd=probe_cwd, cfg=cfg, mode="plan")
+    if not z.ok and _is_zcode_cli_config_error(z.stderr):
+        # First run on a fresh device: the bundled CLI needs its model
+        # provider config and nobody has written it yet. Merge the
+        # documented defaults (never overwriting, never storing secrets)
+        # and re-probe so first use just works.
+        healed = heal_zcode_cli_config()
+        if healed:
+            log("  healed ~/.zcode/cli/config.json (added: "
+                + ", ".join(healed) + "); retrying probe")
+            z = _safe(call_zcode, "Reply with exactly the word OK and nothing else.",
+                     cwd=probe_cwd, cfg=cfg, mode="plan")
+    if z.ok and z.text.strip():
+        sid = "present" if z.session_id else "MISSING"
+        log(f"  headless prompt OK (response={z.text.strip()[:30]!r}, sessionId={sid})")
+        if not z.session_id:
+            failures.append("zcode sessionId")
+        # Ground truth for model/effort: this probe's own rollout record
+        desc = zcode_model_desc(z.session_id)
+        if desc:
+            report.agent_models["zcode"] = f"zcode {desc}"
+            log(f"  model in use: {desc}")
+    else:
+        failures.append("zcode headless prompt")
+        report.error = z.stderr[:600]
+        log(f"  headless prompt FAILED: {z.stderr[:200]}")
+    return failures
+
+
+PREFLIGHT_MARKER = "preflight-ok.json"
+
+
+def load_preflight_markers() -> dict:
+    """{provider: {version, host, passed_at}}. The flat marker of earlier
+    versions reads as Claude and Gemini having passed under Claude Code."""
+    d = Path.home() / ".countersign"
+    try:
+        data = json.loads((d / PREFLIGHT_MARKER).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        pass
+    if (d / "preflight-ok").exists():
+        return {n: {"version": None, "host": "claude", "passed_at": None}
+                for n in ("claude", "gemini")}
+    return {}
+
+
+def save_preflight_markers(cfg: Config, names: list) -> None:
+    markers = load_preflight_markers()
+    for name in names:
+        markers[name] = {"version": backends(cfg).get(name).version(), "host": cfg.drafter,
+                         "passed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    path = Path.home() / ".countersign" / PREFLIGHT_MARKER
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(path, json.dumps(markers, indent=2) + "\n")
+
+
+def preflight_needed(cfg: Config, names: list) -> list:
+    """Which of these providers have not passed preflight from this host in
+    the version installed now."""
+    markers, out = load_preflight_markers(), []
+    for name in names:
+        m = markers.get(name)
+        if not isinstance(m, dict) or m.get("host") != cfg.drafter:
+            out.append(name)
+        elif m.get("version") and backends(cfg).get(name).version() != m["version"]:
+            out.append(name)
+    return out
+
+
+def host_sandbox_block() -> str:
+    """What stops the engine itself from working inside a host's sandbox, or
+    "". No network traffic: the same offline, behind a proxy and with stubs."""
+    d = Path.home() / ".countersign"
+    probe = d / f".write-probe-{os.getpid()}"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        probe.write_text("probe", encoding="utf-8")
+        probe.unlink()
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EROFS, errno.EPERM):
+            return f"{d} is not writable ({e.strerror})"
+        raise OrchestratorError(f"{d} is not usable: {e}")
+    if providers.host_sandbox_env() == "CODEX_SANDBOX_NETWORK_DISABLED":
+        return "the network is switched off (CODEX_SANDBOX_NETWORK_DISABLED is set)"
+    return ""
+
+
+def preflight(cfg: Config, report: RunReport, named: list, assigned: list) -> int:
+    """Environment checks: which providers are hooked up (free), whether a
+    host's sandbox blocks the engine (free), then a live probe of a few tiny
+    calls per provider - the ones named with --providers, else the ones that
+    flags or settings give a role. Never asks for a provider choice.
+
+    With --dry-run nothing is spent: it only lists what is hooked up and, in
+    `preflight_needed`, which providers have no current preflight."""
+    log("preflight: which providers are hooked up")
+    for name, status in cfg.hook_checks.run().items():
+        log(f"  {name}: {'hooked up' if status.ok else 'NOT hooked up'} ({status.reason})")
+    report.providers_checked = cfg.hook_checks.as_dict()
+    report.preflight_needed = preflight_needed(
+        cfg, named or [n for n, s in cfg.hook_checks.results.items() if s.ok])
 
     log("preflight: git (informational, checked against --repo)")
     branch = _git_branch(cfg.repo)
     guard_note = "  [implement pass would REFUSE on this branch]" if branch in ("main", "master") else ""
     log(f"  branch: {branch or 'not a git repo / git unavailable'}{guard_note}")
 
+    blocked = host_sandbox_block()
+    if blocked:
+        report.outcome, report.preflight_failures = "host-sandbox-blocked", ["host sandbox"]
+        report.error = f"{blocked}: {providers.HOST_SANDBOX_ADVICE}"
+        log(f"preflight FAILED: {report.error}")
+        return EXIT_ERROR
+    if cfg.dry_run:
+        log("DRY-RUN: would probe " + (", ".join(named or assigned) or "nothing"))
+        report.outcome = "preflight-ok"
+        return EXIT_CONSENSUS
+
+    failures: list = []
+    errors: list = []
+    passed: list = []
+    sandboxed = False
     # Agent probes run in an isolated temp dir, never in --repo: plan-mode CLIs can
     # read their working directory, and preflight must not touch the target repo's
     # files or context before the full stack is verified. No preflight check needs
     # repo context.
-    with tempfile.TemporaryDirectory(prefix="countersign-preflight-") as probe:
-        probe_cwd = Path(probe)
-        log(f"preflight: claude CLI (launcher, stdin, JSON shape; probes in {probe})")
-        ver_ok = False
-        try:
-            ver = _run(cfg.claude_cmd + ["--version"], timeout=60, cwd=probe_cwd, env_extra={})
-            ver_ok = ver.returncode == 0
-            log(f"  --version rc={ver.returncode}: {(ver.stdout or ver.stderr).strip()[:100]}")
-        except OrchestratorError as e:
-            log(f"  --version failed to launch: {e}")
-        if not ver_ok:
-            failures.append("claude launcher")
-
-        small_err = ""
-        try:
-            small_proc = _run(cfg.claude_cmd + ["-p", "--output-format", "json"],
-                              timeout=cfg.timeout, cwd=probe_cwd, env_extra={},
-                              stdin_text="Reply with exactly the word OK and nothing else.")
-            small_ok = small_proc.returncode == 0
-        except OrchestratorError as e:
-            small_ok, small_proc, small_err = False, None, str(e)
-        if small_ok:
+    for name in named or assigned:
+        with tempfile.TemporaryDirectory(prefix="countersign-preflight-") as probe:
+            report.error = None
+            p = backends(cfg).get(name)
             try:
-                data = json.loads(small_proc.stdout)
-            except ValueError:
-                data = {}
-            text = str(data.get("result", "")).strip()
-            sid = data.get("session_id")
-            model = data.get("model") or next(
-                (str(v) for k, v in data.items()
-                 if "model" in k.lower() and isinstance(v, str) and v), None)
-            if not model:
-                for sf in (Path.home() / ".claude" / "settings.json",
-                           Path.home() / ".claude" / "settings.local.json"):
-                    try:
-                        mv = json.loads(sf.read_text(encoding="utf-8")).get("model")
-                    except (OSError, ValueError):
-                        continue
-                    if mv:
-                        model = f"{mv} (default from {sf.name})"
-                        break
-            if text and sid:
-                log(f"  small stdin prompt OK (result={text[:30]!r}, session_id=present)")
-                report.agent_models["claude"] = (
-                    f"claude (model: {model})" if model else
-                    "claude (model: account default; pin with --model in settings)")
-                log(f"  {report.agent_models['claude']}")
-            else:
-                failures.append("claude json shape (result/session_id)")
-                log(f"  small stdin prompt OK but JSON shape unexpected "
-                    f"(keys: {', '.join(data.keys()) or 'none'})")
-        else:
-            failures.append("claude small stdin prompt (not logged in? try: claude)")
-            log(f"  small stdin prompt FAILED: {(small_err or (small_proc.stderr if small_proc else ''))[:200]}")
-
-        big_payload = "lorem ipsum dolor sit amet " * 380  # ~10 KB
-        big = safe(call_claude,
-            "The text between the markers is padding, provided only for its size. "
-            "Reply with exactly: BIG OK\n"
-            f"<<<{big_payload}>>>",
-            cwd=probe_cwd, cfg=cfg, permission_mode="plan")
-        if big.ok and big.text.strip():
-            log(f"  10KB stdin prompt OK (result={big.text.strip()[:30]!r})")
-        else:
-            failures.append("claude 10KB stdin prompt")
-            log(f"  10KB stdin prompt FAILED: {big.stderr[:200]}")
-
-        def check_zcode() -> None:
-            log("preflight: zcode CLI")
-            if not cfg.api_key:
-                # ZCode 0.16.9+ ignores ZCODE_API_KEY; auth comes from `zcode
-                # login`. Informational only - the probe below decides.
-                log("  note: no ZCODE_API_KEY / desktop-app key found; "
-                    "relying on `zcode login` state")
-            z = safe(call_zcode, "Reply with exactly the word OK and nothing else.",
-                     cwd=probe_cwd, cfg=cfg, mode="plan")
-            if not z.ok and _is_zcode_cli_config_error(z.stderr):
-                # First run on a fresh device: the bundled CLI needs its model
-                # provider config and nobody has written it yet. Merge the
-                # documented defaults (never overwriting, never storing secrets)
-                # and re-probe so first use just works.
-                healed = heal_zcode_cli_config()
-                if healed:
-                    log("  healed ~/.zcode/cli/config.json (added: "
-                        + ", ".join(healed) + "); retrying probe")
-                    z = safe(call_zcode, "Reply with exactly the word OK and nothing else.",
-                             cwd=probe_cwd, cfg=cfg, mode="plan")
-            if z.ok and z.text.strip():
-                sid = "present" if z.session_id else "MISSING"
-                log(f"  headless prompt OK (response={z.text.strip()[:30]!r}, sessionId={sid})")
-                if not z.session_id:
-                    failures.append("zcode sessionId")
-                # Ground truth for model/effort: this probe's own rollout record
-                desc = zcode_model_desc(z.session_id)
-                if desc:
-                    report.agent_models["zcode"] = f"zcode {desc}"
-                    log(f"  model in use: {desc}")
-            else:
-                failures.append("zcode headless prompt")
-                log(f"  headless prompt FAILED: {z.stderr[:200]}")
-
-        # Each reviewer backend is checked only when a stage uses it: with
-        # --reviewer gemini (and --verify-reviewer gemini) the zcode probe is
-        # replaced by the agy gates.
-        if uses_zcode:
-            check_zcode()
-        if uses_gemini:
-            failures += gemini_preflight(cfg, report, Path(probe))
-
+                p.resolve()
+                found = p.probe(report, Path(probe))
+            except OrchestratorError as e:
+                found = [f"{name} setup"]
+                report.error = str(e)
+                log(f"  FAILED: {e}")
+        if not found:
+            passed.append(name)
+            continue
+        failures += found
+        detail = report.error or ""
+        if providers.looks_host_sandbox_blocked(detail) and (
+                providers.host_sandbox_env() or cfg.hook_checks.ok(name)):
+            sandboxed = True
+            report.error = f"{name}: {providers.HOST_SANDBOX_ADVICE}. Its own error: {detail}"
+            log(f"  {report.error}")
+        errors.append(report.error or f"{name}: {', '.join(found)}")
+    if passed:
+        save_preflight_markers(cfg, passed)
+        report.preflight_needed = [n for n in report.preflight_needed if n not in passed]
     if failures:
         log(f"preflight FAILED: {', '.join(failures)}")
-        report.outcome, report.preflight_failures = "preflight-failed", failures
+        report.outcome = "host-sandbox-blocked" if sandboxed else "preflight-failed"
+        report.preflight_failures = failures
+        report.error = "\n".join(errors)
         return EXIT_ERROR
-    checked = [name for name, on in (("zcode", uses_zcode), ("gemini", uses_gemini)) if on]
-    log("preflight OK: claude reachable (stdin delivery, JSON shape); "
-        + ("reviewer backend(s) verified: " + ", ".join(checked) if checked
-           else "no reviewer backend selected"))
+    log("preflight OK: " + (", ".join(passed) + " verified live" if passed else
+                            "no provider has a role yet, nothing probed live "
+                            "(--providers names some)"))
     report.outcome = "preflight-ok"
     return EXIT_CONSENSUS
 
@@ -3359,12 +3510,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), _signal_to_interrupt)
     p = argparse.ArgumentParser(
-        description="countersign consensus engine: review an existing plan with a "
-                    "second model (Gemini through the Antigravity CLI by default; "
-                    "ZCode/GLM or claude by choice), revise it with headless claude, "
-                    "loop until consensus. Invoked by the /countersign Claude Code "
-                    "plugin command.")
-    p.add_argument("plan_file", help="path to the plan document to review (reviewed in place)")
+        description="countersign consensus engine: one agent CLI reviews a plan another one "
+                    "drafted, the drafter revises, until they agree; optionally one "
+                    "implements it and a different one audits. Claude, Codex, Gemini and "
+                    "GLM can each take any role. Driven by the countersign skill.")
+    p.add_argument("plan_file", nargs="?", default=None,
+                   help="path to the plan document to review (reviewed in place). Not needed "
+                        "with --preflight or the --set-* flags")
     p.add_argument("--link-repo", metavar="DIR", action="append", default=[],
                    help="repository the agents may see; REPEAT per repo. A synthetic "
                         "workspace (~/.countersign/ws/<hash>) is built with junction/"
@@ -3460,8 +3612,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--conductor-nit", action="append", default=[],
                    help="with --end-review: short nit category bullet (repeatable)")
     p.add_argument("--drafter", default=None,
-                   help="host/plan author backend (default: claude; accepts model or "
-                        "company aliases like gemini/google/antigravity, glm/z.ai). "
+                   help="host/plan author backend (default: claude; every host passes "
+                        "its own name. Accepts model or company aliases like "
+                        "codex/openai, gemini/google/antigravity, glm/z.ai). "
                         "Default also settable as countersign.drafter")
     p.add_argument("--implement", action="store_true",
                    help="after consensus, run the implement pass. Git push is never automated.")
@@ -3471,23 +3624,23 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "several repos - each gets its own branch-guarded pass "
                         "scoped to its part of the plan")
     p.add_argument("--implementer", default=None,
-                   help="who implements: defaults to the drafter (claude). Accepts "
-                        "models (claude, gemini, glm), companies/tools (anthropic, "
-                        "google, antigravity, agy, z.ai, zcode), or roles (drafter, "
+                   help="who implements: defaults to the drafter. Accepts "
+                        f"models ({', '.join(REVIEWER_BACKENDS)}), companies/tools (anthropic, "
+                        "openai, google, antigravity, agy, z.ai, zcode), or roles (drafter, "
                         "reviewer). Default also settable as countersign.implementer")
     p.add_argument("--record-implement", action="store_true",
                    help="zero-spend helper: record an interactive Conductor "
                         "implementation in impl-state.json so a later audit knows "
                         "who implemented")
     p.add_argument("--apply-impl", action="store_true",
-                   help="apply an isolated-worktree implementation (gemini/glm) "
+                   help="apply an isolated-worktree implementation "
                         "uncommitted into the caller's checkout")
     p.add_argument("--force", action="store_true",
                    help="with --apply-impl: override uncommitted file overlap check")
     p.add_argument("--auditor", "--verify-reviewer", dest="verify_reviewer", default=None,
-                   help="who audits the implementation: defaults to the non-implementer "
-                        "(reviewer when drafter implemented; drafter when reviewer "
-                        "implemented). Accepts model, company/tool, or role aliases. "
+                   help="who audits the implementation: defaults to the drafter when "
+                        "someone else implemented, else to the plan's reviewer, else to the "
+                        "settings or the one other provider hooked up. Accepts model, company/tool, or role aliases. "
                         "Hard rule: implementer can NEVER also be the auditor")
     p.add_argument("--audit-phase", choices=["report", "deliberate", "apply-fix", "verify-fix"],
                    default=None,
@@ -3500,10 +3653,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                    help="with --stage audit: leave verified changes uncommitted instead "
                         "of auto-committing on the feature branch")
     p.add_argument("--reviewer", default=None,
-                   help="who reviews the plan: gemini (default when drafter is claude), "
-                        "claude (default when drafter is gemini), or glm. Accepts model "
-                        "or company/tool aliases. Default also settable as "
-                        "countersign.reviewer in ~/.countersign/config.json")
+                   help=f"who reviews the plan: {', '.join(REVIEWER_BACKENDS)}, or a company/tool "
+                        "alias. Without it: the reviewer of the review in progress, else "
+                        "countersign.reviewer, else countersign.reviewer_priority (both in "
+                        "~/.countersign/config.json), else the one other provider that is "
+                        "hooked up. With several, the run exits "
+                        f"{EXIT_NEEDS_PROVIDER_CHOICE} so the host can ask the user")
+    p.add_argument("--set-reviewer", metavar="NAME", default=None,
+                   help="save NAME as the fixed reviewer (countersign.reviewer) and exit")
+    p.add_argument("--set-reviewer-priority", metavar="A,B,C", default=None,
+                   help="save the order reviewers are preferred in "
+                        "(countersign.reviewer_priority) and exit. The next one takes over "
+                        "only when the preferred one has reached its usage limit")
     p.add_argument("--agy-cli", help="explicit path to the Antigravity CLI (agy)")
     p.add_argument("--gemini-model", metavar="MODEL", default=None,
                    help="model the gemini reviewer runs, as agy names it: a base name "
@@ -3559,16 +3720,38 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "history dir and merge with this file (same question in both: "
                         "the file wins)")
     p.add_argument("--preflight", action="store_true",
-                   help="verify the CLIs live and exit without running the loop: "
-                        "claude (launcher, stdin delivery incl. a ~10KB payload, JSON "
-                        "output shape) plus each reviewer backend a stage uses - zcode, "
-                        "or with --reviewer gemini the agy gates and one tiny live call. "
-                        "Agent probes run in an isolated temp directory")
+                   help="list which providers are hooked up, check that no host sandbox "
+                        "blocks the engine, and probe live (a few tiny calls each) the "
+                        "providers that flags or settings give a role. With --dry-run "
+                        "nothing is spent: preflight_needed in the report names the "
+                        "providers without a current preflight. Agent probes run in an "
+                        "isolated temp directory")
+    p.add_argument("--providers", metavar="A,B", default=None,
+                   help="with --preflight: the providers to probe live")
     p.add_argument("--dry-run", action="store_true",
                    help="print what would be called without invoking any agent")
     args = p.parse_args(argv)
 
-    plan_path = Path(args.plan_file).resolve()
+    if args.providers is not None and not args.preflight:
+        p.error("--providers is only valid with --preflight")
+    if args.set_reviewer is not None or args.set_reviewer_priority is not None:
+        try:
+            if args.set_reviewer_priority is not None:
+                rc = save_reviewer_setting(
+                    "reviewer_priority", selection.parse_priority(args.set_reviewer_priority))
+            if args.set_reviewer is not None:
+                rc = save_reviewer_setting("reviewer",
+                                           selection.backend_setting(args.set_reviewer))
+            return rc
+        except OrchestratorError as e:
+            log(f"ERROR {e}")
+            print(json.dumps({"outcome": "error", "error": str(e)}, separators=(",", ":")),
+                  flush=True)
+            return EXIT_ERROR
+    if args.plan_file is None and not args.preflight:
+        p.error("the following arguments are required: plan_file")
+
+    plan_path = Path(args.plan_file or "preflight").resolve()
     max_iterations = max(1, args.max_iterations if args.max_iterations is not None
                          else (DEFAULT_VERIFY_ITERATIONS if args.verify
                                else DEFAULT_MAX_ITERATIONS))
@@ -3595,28 +3778,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("error: --fork-session-id and --fork-invocation-nonce are mutually "
               "exclusive (both name the fork target)", file=sys.stderr)
         return EXIT_ERROR
-    fork_session_id = args.fork_session_id
-    fork_transcript: Optional[Path] = None
-    if not fork_session_id and not args.no_fork:
-        # Forking the interactive conversation is a candidate by default
-        # (0.5.0); since 0.9.0 whether it actually happens is decided per run
-        # by the measured fork policy, not assumed. With a nonce the invoking
-        # chat is identified exactly; the mtime fallback is only for
-        # nonce-less invocations.
-        fork_session_id, fork_transcript = locate_invocation_transcript(
-            Path.cwd(), args.fork_invocation_nonce)
-        if not fork_session_id and args.fork_invocation_nonce:
-            log("note: invocation nonce matched no session transcript - using "
-                "the newest transcript in this project directory instead")
-            fork_session_id = discover_current_claude_session(Path.cwd())
-        if fork_session_id and args.fork_invocation_nonce:
-            log(f"fork target = invoking session (nonce match): "
-                f"{fork_session_id[:8]}...")
-        if not fork_session_id and not args.dry_run:
-            log("note: no session transcript found to fork - revise "
-                "calls will run as fresh sessions with the context brief "
-                "(pass --fork-session-id <sid> to fork a specific conversation)")
-
     try:
         if args.link_repo and args.repo != ".":
             raise OrchestratorError("--link-repo and --repo are mutually exclusive")
@@ -3661,33 +3822,43 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if candidate.is_file():
                     rules_file = str(candidate)
                     log(f"review rules auto-detected: {candidate}")
-        try:
-            claude_cmd = resolve_claude_cmd(args.claude_cli, args.dry_run)
-        except OrchestratorError as e:
-            if not args.preflight:
-                raise
-            log(f"preflight note: {e} — continuing so the zcode side can still be checked")
-            claude_cmd = ["claude"]
-        # Role resolution: Drafter, Reviewer, Implementer, Auditor.
-        # Accepts model names, company/tool names, or role names ('drafter', 'reviewer').
-        cs_section = load_countersign_config().get("countersign") or {}
+        # Who does what. Accepts model names, company/tool names, or role names
+        # ('drafter', 'reviewer'); the rules are in selection.py.
+        section = load_countersign_config().get("countersign") or {}
         rev_state = pipeline_roles.load_review_state(history_dir) or {}
         impl_state = pipeline_roles.load_impl_state(history_dir) or {}
-
-        drafter_setting = args.drafter or cs_section.get("drafter") or "claude"
         drafter_backend = pipeline_roles.resolve_backend_target(
-            drafter_setting, drafter="claude", allow_roles=False)
+            args.drafter or section.get("drafter") or "claude", drafter="claude",
+            allow_roles=False)
 
-        reviewer_setting = (args.reviewer or cs_section.get("reviewer")
-                            or pipeline_roles.default_reviewer_for(drafter_backend))
-        try:
-            reviewer = pipeline_roles.resolve_backend_target(
-                reviewer_setting, drafter=drafter_backend, allow_roles=False)
-        except OrchestratorError:
-            raise OrchestratorError(
-                f"countersign.reviewer must be one of {', '.join(REVIEWER_BACKENDS)} "
-                f"(or a company alias like google/antigravity/anthropic/z.ai), "
-                f"not {reviewer_setting!r}")
+        # Forking the interactive conversation is a candidate by default
+        # (0.5.0); since 0.9.0 whether it actually happens is decided per run
+        # by the measured fork policy, not assumed. The transcripts are Claude
+        # Code's: with any other host there is no session of ours to fork, and
+        # the newest one lying around belongs to somebody else's conversation.
+        fork_session_id = args.fork_session_id
+        fork_transcript: Optional[Path] = None
+        if not providers.adapter(drafter_backend).forks:
+            if fork_session_id:
+                log(f"note: --fork-session-id is ignored, {drafter_backend} sessions cannot "
+                    "be forked")
+            fork_session_id = None
+        elif not fork_session_id and not args.no_fork:
+            # With a nonce the invoking chat is identified exactly; the mtime
+            # fallback is only for nonce-less invocations.
+            fork_session_id, fork_transcript = locate_invocation_transcript(
+                Path.cwd(), args.fork_invocation_nonce)
+            if not fork_session_id and args.fork_invocation_nonce:
+                log("note: invocation nonce matched no session transcript - using "
+                    "the newest transcript in this project directory instead")
+                fork_session_id = discover_current_claude_session(Path.cwd())
+            if fork_session_id and args.fork_invocation_nonce:
+                log(f"fork target = invoking session (nonce match): "
+                    f"{fork_session_id[:8]}...")
+            if not fork_session_id and not args.dry_run:
+                log("note: no session transcript found to fork - revise "
+                    "calls will run as fresh sessions with the context brief "
+                    "(pass --fork-session-id <sid> to fork a specific conversation)")
 
         # Effective stage: explicit --stage wins; else --record-implement/--apply-impl
         # imply implement; legacy --verify runs legacy run_verify; default is review.
@@ -3699,83 +3870,99 @@ def main(argv: Optional[list[str]] = None) -> int:
             stage = "verify"
         else:
             stage = "review"
+        no_agent_op = bool(args.end_review or args.record_implement or args.apply_impl)
+        cli_paths = {"claude": args.claude_cli, "gemini": args.agy_cli, "glm": args.zcode_cli}
+        checks = providers.HookChecks(sys.modules[__name__], cli_paths)
+        priority = selection.configured_priority(section)
 
-        # Plan reviewer recorded in review-state.json takes precedence for 'reviewer' role
-        recorded_plan_reviewer = rev_state.get("reviewer") or reviewer
+        # The sign-in checks behind a choice are free, but they run only when
+        # this stage needs the role and nothing names who takes it. When the
+        # user has to be asked, the run stops below, before anything is spent.
+        no_choice: Optional[selection.NoChoice] = None
+        reviewer_choice: Optional[selection.Choice] = None
+        if stage == "review" and not no_agent_op and not args.preflight:
+            try:
+                reviewer_choice = selection.select_reviewer(
+                    flag=args.reviewer, state=rev_state, section=section,
+                    drafter=drafter_backend, checks=checks)
+            except selection.NoChoice as e:
+                no_choice = e
+            reviewer = reviewer_choice.name if reviewer_choice else ""
+        else:
+            reviewer = selection.known_reviewer(args.reviewer, rev_state, section) or ""
 
-        # Implementer resolution:
-        #   - In audit/verify without explicit --implementer, prefer recorded impl-state.json
-        #   - Otherwise: explicit flag -> config -> drafter (default)
+        # Implementer: in audit/verify without --implementer the recorded one,
+        # else flag -> config -> drafter.
         if stage in ("audit", "verify") and not args.implementer and impl_state.get("implementer"):
             impl_setting = impl_state["implementer"]
         else:
-            impl_setting = args.implementer or cs_section.get("implementer")
-        implementer = pipeline_roles.resolve_backend_target(
-            impl_setting, drafter=drafter_backend, reviewer=recorded_plan_reviewer,
+            impl_setting = args.implementer or section.get("implementer")
+        implementer = drafter_backend if no_choice else pipeline_roles.resolve_backend_target(
+            impl_setting, drafter=drafter_backend, reviewer=reviewer,
             default_role="drafter", allow_roles=True)
 
         gemini_model = (args.gemini_model if args.gemini_model is not None
-                        else cs_section.get("gemini_model"))
+                        else section.get("gemini_model"))
         gemini_model = str(gemini_model).strip() if gemini_model else agy_client.AUTO_MODEL
-        gemini_effort = str(args.gemini_effort or cs_section.get("gemini_effort")
+        gemini_effort = str(args.gemini_effort or section.get("gemini_effort")
                             or agy_client.DEFAULT_EFFORT).lower()
         if gemini_effort not in agy_client.EFFORTS:
             raise OrchestratorError(
                 f"countersign.gemini_effort must be one of "
                 f"{', '.join(agy_client.EFFORTS)}, not {gemini_effort!r}")
 
-        # Auditor / verify_reviewer resolution. Hard no-self-audit is checked
-        # inside the report try-block below so invalid pairings emit a JSON
-        # report with outcome="invalid-role-pairing".
+        # Auditor. The no-self-audit rule is reported from inside the report
+        # block below, so an invalid pairing still emits its JSON line.
         auditor_pairing_error: Optional[str] = None
-        if args.verify_reviewer:
+        auditor_choice: Optional[selection.Choice] = None
+        audit_or_verify = stage in ("audit", "verify") and not args.preflight
+        if audit_or_verify:
             try:
-                verify_reviewer = pipeline_roles.resolve_auditor(
-                    args.verify_reviewer, implementer=implementer,
-                    drafter=drafter_backend, plan_reviewer=recorded_plan_reviewer)
+                auditor_choice = selection.select_auditor(
+                    flag=args.verify_reviewer,
+                    state=pipeline_roles.load_audit_state(history_dir) or {},
+                    implementer=implementer, drafter=drafter_backend,
+                    reviewer_flag=args.reviewer, review_state=rev_state, section=section,
+                    checks=checks)
+                auditor = auditor_choice.name
+            except selection.NoChoice as e:
+                no_choice, auditor = e, ""
             except OrchestratorError as e:
-                verify_reviewer = pipeline_roles.resolve_backend_target(
-                    args.verify_reviewer, drafter=drafter_backend,
-                    reviewer=recorded_plan_reviewer, allow_roles=True)
+                if not args.verify_reviewer:
+                    raise
+                auditor = pipeline_roles.resolve_backend_target(
+                    args.verify_reviewer, drafter=drafter_backend, reviewer=reviewer)
                 auditor_pairing_error = str(e)
+        elif args.verify_reviewer:
+            auditor = pipeline_roles.resolve_backend_target(
+                args.verify_reviewer, drafter=drafter_backend, reviewer=reviewer)
         else:
-            verify_reviewer = pipeline_roles.resolve_auditor(
-                None, implementer=implementer,
-                drafter=drafter_backend, plan_reviewer=recorded_plan_reviewer)
+            # not needed yet: only what is already certain
+            auditor = next((n for n in (drafter_backend, reviewer)
+                            if n and not same_model_family(n, implementer)), "")
 
         if stage == "review" and not (args.implement or args.preflight) and (
                 args.implementer or args.verify_reviewer or args.check):
             log("note: --implementer/--auditor/--check only take "
                 "effect with --stage implement|audit, --implement or --verify - ignoring them")
 
-        # Which reviewer CLIs this run actually needs up front.
-        no_agent_op = bool(args.end_review or args.record_implement or args.apply_impl)
-        audit_or_verify = stage in ("audit", "verify")
-        impl_stage = stage == "implement" or bool(args.implement)
-        needs_gemini_readonly = (
-            not no_agent_op and (
-                (stage == "review" and (reviewer == "gemini" or drafter_backend == "gemini"))
-                or (audit_or_verify and verify_reviewer == "gemini")
-                or (args.preflight and (reviewer == "gemini" or verify_reviewer == "gemini"))
-            )
-        )
-        uses_gemini_cli = (
-            needs_gemini_readonly
-            or (impl_stage and not no_agent_op and implementer == "gemini")
-            or (stage == "audit" and implementer == "gemini")
-        )
-        uses_zcode = (
-            not no_agent_op and (
-                (stage == "review" and (reviewer == "glm" or drafter_backend == "glm"))
-                or (audit_or_verify and (verify_reviewer == "glm" or implementer == "glm"))
-                or (impl_stage and implementer == "glm")
-                or (args.preflight and (reviewer == "glm" or verify_reviewer == "glm"))
-            )
-        )
+        # `gated` run their zero-cost gates before anything is spent or locked;
+        # `used` also covers the ones a later step calls.
+        gated: list = []
+        if not (no_agent_op or no_choice or args.preflight):
+            if stage == "review":
+                gated = [drafter_backend, reviewer]
+            elif audit_or_verify and not auditor_pairing_error:
+                gated = [auditor]
+        used = list(gated)
+        if not (no_agent_op or no_choice or args.preflight or auditor_pairing_error):
+            if args.implement or stage in ("implement", "audit"):
+                used.append(implementer)
+            elif stage == "verify":
+                used.append(implementer if providers.adapter(implementer).delegated
+                            else drafter_backend)
+        used, gated = list(dict.fromkeys(used)), list(dict.fromkeys(gated))
         cfg = Config(
-            zcode_cmd=(resolve_zcode_cmd(args.zcode_cli, args.dry_run) if uses_zcode
-                       else []),
-            claude_cmd=claude_cmd,
             api_key=zcode_api_key(),
             repo=repo,
             plan_path=plan_path,
@@ -3799,12 +3986,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             fork_explicit=bool(args.fork_session_id),
             heartbeat_secs=max(0, args.heartbeat),
             implementer=implementer,
-            verify_reviewer=verify_reviewer,
+            verify_reviewer=auditor,
+            reviewer_choice=reviewer_choice,
+            auditor_choice=auditor_choice,
+            reviewer_priority=priority,
+            hook_checks=checks,
+            cli_paths=cli_paths,
             checks=list(args.check or []),
             reviewer=reviewer,
             drafter=drafter_backend,
-            agy_cmd=(agy_client.resolve_agy_cmd(args.agy_cli, args.dry_run)
-                     if uses_gemini_cli else []),
             gemini_model=(None if gemini_model == agy_client.AUTO_MODEL else gemini_model),
             gemini_effort=gemini_effort,
             stage=stage,
@@ -3820,25 +4010,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             apply_impl=bool(args.apply_impl),
             force_apply=bool(args.force),
         )
-        log(f"drafter : {cfg.drafter} ({' '.join(cfg.claude_cmd if cfg.drafter == 'claude' else (cfg.agy_cmd if cfg.drafter == 'gemini' else cfg.zcode_cmd))})")
-        if cfg.reviewer == "gemini":
-            log(f"reviewer: gemini (agy: {' '.join(cfg.agy_cmd)})")
-        elif cfg.reviewer == "claude":
-            log(f"reviewer: claude ({' '.join(cfg.claude_cmd)})")
-        else:
-            log(f"reviewer: {' '.join(cfg.zcode_cmd)}")
-        log(f"stage={stage} implementer={cfg.implementer} auditor={cfg.verify_reviewer}")
-        if stage == "review" and same_model_family(cfg.drafter, cfg.reviewer):
-            log(f"WARNING: the drafter and the plan reviewer are both {cfg.drafter} - the "
-                "point of the loop is a second opinion")
-        if uses_zcode:
-            pin = zcode_configured_model()
-            log(f"reviewer model pin (from ~/.zcode/cli/config.json): {pin}" if pin else
-                "reviewer model pin: unset (CLI default; actual model logged "
-                "after the first reviewer call)")
-            if not cfg.api_key and not cfg.dry_run:
-                log("WARNING: no ZCODE_API_KEY found (env or ~/.zcode/v2/config.json); "
-                    "reviewer calls will likely fail.")
         log(f"strategy={cfg.strategy} max-iterations={cfg.max_iterations} repo={cfg.repo}")
         global HEARTBEAT_SECS
         HEARTBEAT_SECS = cfg.heartbeat_secs
@@ -3850,6 +4021,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             strategy=cfg.strategy, stage=stage, drafter=cfg.drafter,
             reviewer=cfg.reviewer, implementer=cfg.implementer,
             auditor=cfg.verify_reviewer)
+        cfg.report = report
+        for choice in (reviewer_choice, auditor_choice):
+            for w in choice.warnings if choice else []:
+                report.warnings.append(w)
+                log(f"WARNING: {w}")
         try:
             # Enforce hard no-self-audit BEFORE creating workspaces or spending quota.
             if audit_or_verify and auditor_pairing_error:
@@ -3885,17 +4061,47 @@ def main(argv: Optional[list[str]] = None) -> int:
                     plan_path, repos_resolved or []):
                     report.warnings.append(w)
                     log(f"WARNING: {w}")
-            if needs_gemini_readonly and not args.dry_run and not args.preflight:
-                # The Gemini reviewer's read-only checkout and its zero-quota
-                # gates, before anything is spent or locked.
-                try:
-                    cfg.gemini = GeminiReviewer.create(cfg, gemini_repos(cfg))
-                    cfg.gemini.report = report
-                except OrchestratorError as e:
-                    report.error = str(e)
-                    raise
             if args.preflight:
-                return preflight(cfg, report)
+                named = [selection.backend_setting(n)
+                         for n in (args.providers or "").split(",") if n.strip()]
+                assigned = [n for n in (
+                    # the default drafter counts only where its CLI exists: another
+                    # host that forgot --drafter must not need Claude Code
+                    (cfg.drafter if args.drafter or section.get("drafter")
+                     or checks.run(["claude"])["claude"].installed else ""),
+                    reviewer, implementer if args.implementer or section.get("implementer")
+                    else "", auditor if args.verify_reviewer else "", *priority) if n]
+                return preflight(cfg, report, list(dict.fromkeys(named)),
+                                 list(dict.fromkeys(assigned)))
+            if no_choice is not None:
+                report.outcome = no_choice.outcome
+                report.error = str(no_choice)
+                report.provider_choice_role = no_choice.role
+                report.provider_candidates = no_choice.candidates
+                report.providers_checked = checks.as_dict()
+                log(f"{no_choice.outcome.upper()}: {report.error}")
+                return (EXIT_NEEDS_PROVIDER_CHOICE
+                        if no_choice.outcome == "needs-provider-choice" else EXIT_ERROR)
+            try:
+                for name in used:
+                    backends(cfg).get(name).resolve()
+                def who(name: str) -> str:
+                    return backends(cfg).get(name).describe() if name in used else (name or "-")
+                log(f"drafter : {who(cfg.drafter)}")
+                log(f"reviewer: {who(cfg.reviewer)}")
+                log(f"stage={stage} implementer={cfg.implementer} "
+                    f"auditor={cfg.verify_reviewer or '-'}")
+                if reviewer_choice and reviewer_choice.source == "implied":
+                    log(f"{cfg.reviewer} is the only other provider hooked up: it reviews")
+                if reviewer_choice and same_model_family(cfg.drafter, cfg.reviewer):
+                    log(f"WARNING: the drafter and the plan reviewer are both {cfg.drafter} - "
+                        "the point of the loop is a second opinion")
+                if not cfg.dry_run:
+                    for name in gated:
+                        backends(cfg).get(name).ready(report)
+            except OrchestratorError as e:
+                report.error = str(e)
+                raise
             plan_lock = acquire_plan_lock(cfg.history_dir) if not cfg.dry_run else "dry-run"
             if plan_lock is None:
                 report.outcome = "locked"
@@ -3930,12 +4136,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                             "to continue from persisted state")
             raise
         finally:
-            # The Gemini reviewer's tally (model, quota points, denials) goes
-            # into the report, and its checkout is dropped when nothing
-            # resumes from it.
-            gemini = cfg.gemini
-            if gemini is not None:
-                gemini.finish(report, report.outcome)
+            # Every provider the run used leaves its tally in the report and
+            # drops its checkout when nothing resumes from it.
+            backends(cfg).finish(report, report.outcome)
             # stdout carries exactly one machine-readable line on every exit path.
             print(json.dumps(asdict(report), separators=(",", ":")), flush=True)
     except OrchestratorError as e:
