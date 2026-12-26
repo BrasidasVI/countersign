@@ -116,7 +116,7 @@ class Scene:
         self.path = hermetic_path(tmp / "bin")
 
     def env(self, extra: dict | None = None) -> dict:
-        e = os.environ.copy()
+        e = {k: v for k, v in os.environ.items() if k != "ZCODE_API_KEY"}
         e.update({
             "HOME": str(self.home),
             "CS_STUB_STATE_DIR": str(self.state),

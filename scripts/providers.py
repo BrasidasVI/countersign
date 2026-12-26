@@ -272,7 +272,8 @@ class Provider:
         """Drop a review checkout an earlier process of this plan kept."""
 
     def checkout_names(self) -> dict:
-        """{directory name in this provider's checkout: repository name}."""
+        """{directory name in this provider's checkout: repository name}, in
+        lower case, as a verdict's repos_touched is."""
         return {}
 
     def probe(self, report, probe_dir: Path) -> list:
@@ -404,6 +405,7 @@ class GeminiProvider(Provider):
             self.resolve()
             self.cfg.gemini = self.cl.GeminiReviewer.create(
                 self.cfg, self.cl.checkout_repos(self.cfg))
+        report = report or self.cfg.report
         if report is not None:
             self.cfg.gemini.report = report
         return self.cfg.gemini
@@ -480,7 +482,7 @@ class GeminiProvider(Provider):
 
     def checkout_names(self):
         g = self.cfg.gemini
-        return {w.name: Path(r).name for r, w in g.ws.worktrees.items()} if g else {}
+        return _checkout_names(g.ws) if g else {}
 
     def probe(self, report, probe_dir):
         return self.cl.gemini_preflight(self.cfg, report, probe_dir)
@@ -791,10 +793,14 @@ class CodexProvider(Provider):
         _drop_kept_checkout(ws, self.name, self.cl.checkout_repos(self.cfg))
 
     def checkout_names(self):
-        return ({w.name: Path(r).name for r, w in self.ws.worktrees.items()} if self.ws else {})
+        return _checkout_names(self.ws) if self.ws else {}
 
     def probe(self, report, probe_dir):
         return self.cl.codex_preflight(self.cfg, report, probe_dir)
+
+
+def _checkout_names(ws) -> dict:
+    return {w.name.lower(): Path(r).name.lower() for r, w in ws.worktrees.items()}
 
 
 def _drop_kept_checkout(ws, name: str, repos: list) -> None:

@@ -26,6 +26,7 @@ CS_STUB_MATRIX=1 scripts verdicts as in stub_claude.py. CS_CODEX_MODE:
   write      changes a review checkout behind the lock
   badjson    call 1 answers prose
   hang       never answers
+  nothread   no thread.started event
 CS_CODEX_VERSION sets the version. Calls go to calls.jsonl in the state dir.
 """
 import hashlib
@@ -189,7 +190,8 @@ if MODE == "lost" and session:
 if MODE == "hang":
     time.sleep(600)
 thread = session or f"stub-codex-{n}"
-emit({"type": "thread.started", "thread_id": thread})
+if MODE != "nothread":
+    emit({"type": "thread.started", "thread_id": thread})
 emit({"type": "turn.started"})
 
 

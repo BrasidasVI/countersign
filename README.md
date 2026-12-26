@@ -93,8 +93,9 @@ on disk, and every call is compared with a snapshot: one that changed anything
 is void. Codex's read-only sandbox stops writes and network access, but do not
 assume it stops Codex from *reading* files outside the checkout.
 
-**Windows:** Claude and GLM roles work. Codex and Gemini roles need Linux or
-macOS for now, because their isolation relies on POSIX file permissions.
+**Windows:** Claude and GLM roles work, except that an audit cannot apply a fix
+to work done in your checkout. Codex and Gemini roles need Linux or macOS for
+now, because their isolation relies on POSIX file permissions.
 
 ## Install
 
@@ -233,8 +234,10 @@ without os-encrypted credentials (pre-3.18.2) skip all of this.
 "have Codex audit it". The skill runs only the stages you asked for. An audit
 covers the whole change on the feature branch, uncommitted and untracked files
 included, against the agreed plan. Commits are made as your git identity,
-without agent attribution. Your own unrelated edits are left alone. Push stays
-yours.
+without agent attribution. If the implementer worked in your checkout, the
+audit covers **and commits everything uncommitted there**, so park unrelated
+edits first. If it worked in an isolated worktree, only its paths are committed.
+Push stays yours.
 
 **Claude Code command:** work on a plan in a normal conversation — draft
 it, paste it, or point at an existing doc. Then:

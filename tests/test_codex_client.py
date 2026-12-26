@@ -127,6 +127,9 @@ def main() -> None:
         check("the parent's environment is untouched", os.environ.get("OPENAI_API_KEY") == "k")
         r = call(session="stub-codex-1")
         check("a session is resumed", r.ok and r.session_id == "stub-codex-1", r.stderr)
+        r = call("nothread", session="stub-codex-1")
+        check("a resumed turn that names no session keeps the one passed in",
+              r.ok and r.session_id == "stub-codex-1", str(r))
         for mode, failure, words in (
                 ("signedout", "signed-out", "codex login"), ("limit", "rate-limit", "usage limit"),
                 ("bwrap", "sandbox", "own sandbox"), ("badmodel", "unknown-model", "--codex-model"),

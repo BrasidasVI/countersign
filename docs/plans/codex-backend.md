@@ -449,6 +449,7 @@ Record the version tested as the measured version (0.180.0 is current).
 - **Workspace state file (§5.3).** It is kept beside the workspaces, in `wt-state/`, so it is never part of a snapshot.
 - **Unfinished implementations.** A failed implementation pass can no longer be applied or audited.
 - **Ignored artifacts.** Audits failed in a repository that git-ignores `.countersign/`, such as this one. Fixed.
+- **Audit (2026-12-26, Gemini audited, Claude implemented).** Two blocking findings, both fixed and agreed: a looping review lost its open objections when it stopped mid-loop, and some tests promised in §9.1 were missing. The minor findings are fixed too, including a disputed audit fix staying in the implementer's worktree. A separate read-through found that a clean audit of already committed work ended in an error.
 - **Not checked:** the skill being followed by an interactive Codex or Antigravity session.
 
 ### 9.3 Live check by a signed-in user

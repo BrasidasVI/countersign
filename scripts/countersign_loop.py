@@ -1527,6 +1527,9 @@ def run_loop(cfg: Config, implement: bool, report: RunReport) -> int:
                             "reviewer": cfg.reviewer,
                             "raw": verdict.raw},
                            indent=2, ensure_ascii=False), encoding="utf-8")
+            save_reviewer(cfg, status="in-review", round=i,
+                          reviewer_session_id=reviewer_session,
+                          pending_objections=prior_objections)
         log(f"iteration {i}: verdict={'APPROVE' if verdict.approve else 'REVISE'} "
             f"({len(verdict.blocking)} blocking, {len(verdict.minor)} minor, "
             f"{len(verdict.open_questions)} open questions) "
@@ -1670,6 +1673,10 @@ def run_loop(cfg: Config, implement: bool, report: RunReport) -> int:
             write_atomic(cfg.plan_path, plan_text + "\n")
             vnum += 1
             snapshot(cfg.plan_path, cfg.history_dir, f"plan-v{vnum:02d}.md")
+            save_reviewer(cfg, status="revised", round=i,
+                          pending_objections=prior_objections,
+                          **({"drafter_session_id": drafter_session}
+                             if drafter_session else {}))
         log(f"revised plan written ({len(plan_text)} chars, "
             f"{len(plan_text) - prev_len:+d} vs previous) -> {cfg.plan_path}")
 
@@ -1775,6 +1782,17 @@ def git_run(repo: Path, *argv: str, check: bool = True) -> subprocess.CompletedP
             f"git -C {repo} {' '.join(argv[:3])} failed: "
             f"{(proc.stderr or proc.stdout).strip()[:300]}")
     return proc
+
+
+def stage_all(repo: Path, excludes: list) -> bool:
+    """Stage everything but countersign's own files. False when there is
+    nothing to commit: the reviewed diff runs from the merge-base, so all of
+    it can be on the branch already."""
+    git_run(repo, "add", "-A", "--", *(["."] + excludes))
+    if git_run(repo, "diff", "--cached", "--quiet", check=False).returncode == 0:
+        log(f"{repo.name}: the reviewed work is already committed, nothing to add")
+        return False
+    return True
 
 
 def load_countersign_config() -> dict:
@@ -2467,7 +2485,8 @@ def run_verify(cfg: Config, report: RunReport) -> int:
             git_run(repo, "add", "-A", "--", *paths)
             git_run(repo, "commit", "-m", message, "--", *paths)
         else:
-            git_run(repo, "add", "-A", "--", *(["."] + excludes[repo]))
+            if not stage_all(repo, excludes[repo]):
+                continue
             git_run(repo, "commit", "-m", message)
         sha = git_run(repo, "rev-parse", "HEAD").stdout.strip()
         commits.append({"repo": str(repo), "branch": r["branch"], "sha": sha})
@@ -3276,7 +3295,9 @@ def codex_preflight(cfg: Config, report: RunReport, probe: Path) -> list:
         if (probe / "preflight-review").exists():
             workspaces.ReviewWorkspace(probe / "preflight-review").load().remove()
     if not res.ok:
-        report.error = f"the codex live probe failed: {res.stderr[:600]}"
+        # a sandbox block carries the way out at its end: never cut that
+        cut = None if res.failure == "host-sandbox-blocked" else 600
+        report.error = f"the codex live probe failed: {res.stderr[:cut]}"
         log(f"  live probe FAILED: {res.stderr[:300]}")
         return ["codex live probe"]
     reply = extract_json_object(res.text) or {}
@@ -3526,7 +3547,10 @@ def preflight(cfg: Config, report: RunReport, named: list, assigned: list) -> in
             continue
         failures += found
         detail = report.error or ""
-        if providers.looks_host_sandbox_blocked(detail) and (
+        if providers.HOST_SANDBOX_ADVICE in detail:
+            sandboxed = True           # the adapter recognised it already
+            report.error = f"{name}: {detail}"
+        elif providers.looks_host_sandbox_blocked(detail) and (
                 providers.host_sandbox_env() or cfg.hook_checks.ok(name)):
             sandboxed = True
             report.error = f"{name}: {providers.HOST_SANDBOX_ADVICE}. Its own error: {detail}"
@@ -3798,6 +3822,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.providers is not None and not args.preflight:
         p.error("--providers is only valid with --preflight")
+    if args.set_reviewer is not None and args.set_reviewer_priority is not None:
+        p.error("--set-reviewer and --set-reviewer-priority are two ways to choose: "
+                "give one of them")
     if args.set_reviewer is not None or args.set_reviewer_priority is not None:
         try:
             if args.set_reviewer_priority is not None:

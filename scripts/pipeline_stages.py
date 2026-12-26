@@ -84,8 +84,10 @@ def _run_worktree_checks(checks: list, worktrees_by_repo: dict, timeout: int) ->
 
 
 def _apply_patch_to_repo(cl, repo: Path, patch_text: str, *,
-                         check_overlap: bool = True, force: bool = False) -> list:
-    """Apply a git diff uncommitted onto `repo`. Returns list of touched paths."""
+                         check_overlap: bool = True, force: bool = False,
+                         reverse: bool = False) -> list:
+    """Apply a git diff uncommitted onto `repo` (`reverse`: take it out again).
+    Returns list of touched paths."""
     if not patch_text.strip():
         return []
     # Extract paths touched by the patch
@@ -112,7 +114,8 @@ def _apply_patch_to_repo(cl, repo: Path, patch_text: str, *,
                 f"refusing to apply patch to {repo.name}: overlapping uncommitted "
                 f"changes in {', '.join(overlap[:8])} (resolve or pass --force)")
     proc = subprocess.run(
-        ["git", "-C", str(repo), "apply", "--whitespace=nowarn", "-"],
+        ["git", "-C", str(repo), "apply", "--whitespace=nowarn",
+         *(["-R"] if reverse else []), "-"],
         input=patch_text, capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=120,
     )
@@ -162,7 +165,8 @@ def _commit_touched_repos(cl, cfg, report, repos: list, intent_text: str,
             cl.git_run(repo, "add", "-A", "--", *paths)
             cl.git_run(repo, "commit", "-m", message, "--", *paths)
         else:
-            cl.git_run(repo, "add", "-A", "--", *(["."] + excludes[repo]))
+            if not cl.stage_all(repo, excludes[repo]):
+                continue
             cl.git_run(repo, "commit", "-m", message)
         sha = cl.git_run(repo, "rev-parse", "HEAD").stdout.strip()
         commits.append({"repo": str(repo), "branch": r["branch"], "sha": sha})
@@ -1302,7 +1306,7 @@ def run_audit_stage(cl, cfg, report) -> int:
 
         pre_fix_refs: dict = {}
         fix_ws: Optional[workspaces.WriteWorkspace] = None
-        impl_worktrees: dict = {}      # where a fix made elsewhere has to go
+        impl_worktrees: dict = {}      # where a fix made elsewhere has to go, once agreed
         prov = cl.backends(cfg).get(auditor)
         ws_key = [str(cfg.plan_path), *(str(Path(r).resolve()) for r in repos)]
         if is_worktree_mode:
@@ -1362,13 +1366,12 @@ def run_audit_stage(cl, cfg, report) -> int:
                 if p_text.strip():
                     patch_parts.append(f"### repo: {repo.name}\n{p_text.strip()}")
             cl.write_atomic(fix_patch_path, ("\n".join(patch_parts) + "\n") if patch_parts else "(no diff)\n")
-            for repo, wt in impl_worktrees.items():
-                _apply_patch_to_repo(cl, wt, per_repo_fix_patches[str(repo)], check_overlap=False)
             fix_checks = _run_worktree_checks(cfg.checks, worktrees_by_repo, cfg.timeout)
             save_state(phase="fix-applied", fix_patch_file=str(fix_patch_path),
                        fix_summary=fix_summary, fix_checks=fix_checks,
                        fix_workspace_root=fix_ws_root, pre_fix_refs=pre_fix_refs,
-                       per_repo_fix_patches=per_repo_fix_patches)
+                       per_repo_fix_patches=per_repo_fix_patches,
+                       fix_made_elsewhere=bool(impl_worktrees))
         report.audit_fix_patch = str(fix_patch_path)
         if target_phase == "apply-fix":
             report.outcome = "audit-fix-applied"
@@ -1408,7 +1411,21 @@ def run_audit_stage(cl, cfg, report) -> int:
                 **parsed_c,
             })
 
+        # Worktree mode: the implementer's checkouts hold the fix exactly when
+        # it is agreed, so --apply-impl never lands a disputed one.
+        impl_checkouts = ({str(Path(r["repo"]).resolve()): Path(r["worktree"])
+                           for r in (impl_state or {}).get("repos") or []}
+                          if is_worktree_mode and not cfg.dry_run else {})
+
+        def move_fix(reverse: bool) -> None:
+            for repo, text in (audit_state.get("per_repo_fix_patches") or {}).items():
+                if repo in impl_checkouts:
+                    _apply_patch_to_repo(cl, impl_checkouts[repo], text, check_overlap=False,
+                                         reverse=reverse)
+
         if parsed_c["verdict"] == "disagree":
+            if not audit_state.get("fix_made_elsewhere"):
+                move_fix(reverse=True)
             save_state(phase="fix-disputed", disagreements=parsed_c["disagreements"])
             report.outcome = "audit-fix-disputed"
             log(f"AUDIT FIX DISPUTED by implementer ({implementer}): "
@@ -1418,6 +1435,9 @@ def run_audit_stage(cl, cfg, report) -> int:
         # Implementer agreed! Apply verified changes & auto-commit (unless --no-commit)
         log(f"audit Phase D: implementer ({implementer}) AGREED with auditor's fix "
             f"({len(parsed_c['lessons_learned'])} lesson(s) recorded)")
+        if audit_state.get("fix_made_elsewhere"):
+            move_fix(reverse=False)
+            save_state(fix_made_elsewhere=False)     # a re-run must not apply it twice
         rc = _land(cl, cfg, report, impl_state or {}, repos, intent_text, minors_total,
                    is_worktree_mode=is_worktree_mode,
                    fix_patches=audit_state.get("per_repo_fix_patches"))

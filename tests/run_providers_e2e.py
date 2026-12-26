@@ -17,6 +17,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -93,11 +94,22 @@ class Scene:
         d.mkdir(exist_ok=True)
         (d / "config.json").write_text(json.dumps({"countersign": section}))
 
-    def run(self, *args, plan: bool = True, **env) -> tuple:
+    def seed_claude_transcript(self, sid: str = "seeded-claude-session") -> Path:
+        encoded = re.sub(r"[^A-Za-z0-9-]", "-", str(self.repo.resolve()))
+        proj = self.home / ".claude" / "projects" / encoded
+        proj.mkdir(parents=True, exist_ok=True)
+        path = proj / f"{sid}.jsonl"
+        path.write_text(
+            json.dumps({"sessionId": sid, "type": "user", "message": "seeded"}) + "\n",
+            encoding="utf-8")
+        return path
+
+    def run(self, *args, plan: bool = True, no_fork: bool = True, **env) -> tuple:
         proc = subprocess.run(
             [sys.executable, str(ENGINE), *([str(self.plan)] if plan else []),
              *(["--link-repo", str(self.repo)] if plan else []),
-             "--heartbeat", "0", "--max-retries", "0", "--no-fork", *args],
+             "--heartbeat", "0", "--max-retries", "0",
+             *(["--no-fork"] if no_fork else []), *args],
             capture_output=True, text=True, env={**self.env, **env}, cwd=self.repo, timeout=240)
         lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]
         return proc.returncode, json.loads(lines[-1]) if lines else {}, proc.stderr
@@ -322,6 +334,52 @@ def priority(tmp: Path) -> None:
     check("P and resumes the reviewer's session",
           resumed[-3:] == ["resume", "stub-codex-1", "-"], resumed)
 
+    # non---step run_loop() stopping on all-exhausted rate limits after round 1
+    # revision, then resuming after gemini's reset_at both without --step and
+    # with --step --continue-review
+    for mode, resume_args in (("loop", ()), ("step", ("--step", "--continue-review"))):
+        s = Scene(tmp, f"p-loop-all-{mode}", config=order,
+                  CS_CODEX_LIMIT_AT="2", CS_AGY_MODE="quota")
+        rc, rep, err = s.run("--drafter", "claude")
+        state = s.state()
+        check(f"P looping run all-exhausted after round 1 revision persists state ({mode})",
+              rc == 2 and rep["outcome"] == "rate-limited"
+              and state.get("status") == "revised" and state.get("round") == 1
+              and any("codex objection" in ob.get("point", "")
+                      for ob in state.get("pending_objections") or []),
+              f"{rc} {rep} {state} {err}")
+        for e in state["exhausted_reviewers"]:
+            e["reset_at"] = "2020-01-01T00:00:00+00:00" if e["name"] == "gemini" else (
+                "2099-01-01T00:00:00+00:00")
+        (s.history / "review-state.json").write_text(json.dumps(state))
+        rc, rep, err = s.run(*resume_args, "--drafter", "claude", CS_AGY_MODE="revise")
+        gemini_calls = s.calls("gemini")
+        post = gemini_calls[-1] if gemini_calls else {}
+        check(f"P looping resume ({mode}) passes prior codex objection, reaches consensus, "
+              "and does not revise twice",
+              rc == 0 and rep["outcome"] == "consensus" and rep["reviewer"] == "gemini"
+              and len(gemini_calls) == 2
+              and "Prior objections" in post.get("prompt", "")
+              and "codex objection" in post.get("prompt", "")
+              and s.plan.read_text().count("## Stub revision") == 1,
+              f"{rc} {rep} {post} {err}")
+
+    # priority failover on a JSON parse-retry rebuilds the prompt fresh
+    s = Scene(tmp, "p-parse-retry-failover", config=order,
+              CS_CODEX_MODE="badjson", CS_CODEX_LIMIT_AT="2")
+    rc, rep, err = s.run("--step", "--drafter", "claude")
+    codex_calls = s.calls("codex")
+    gemini_calls = s.calls("gemini")
+    check("P parse-retry failover: second codex prompt asks for JSON, replacement gemini "
+          "prompt omits it and starts fresh",
+          rc == 7 and rep["reviewer"] == "gemini"
+          and len(codex_calls) == 2
+          and "your PREVIOUS reply was not valid JSON" in codex_calls[1]["prompt"]
+          and len(gemini_calls) == 1
+          and "your PREVIOUS reply was not valid JSON" not in gemini_calls[0]["prompt"]
+          and "--conversation" not in gemini_calls[0]["args"],
+          f"{rc} {rep} {codex_calls} {gemini_calls} {err}")
+
 
 def audits(tmp: Path) -> None:
     print("scenario A: the auditor and usage limits")
@@ -366,6 +424,32 @@ def audits(tmp: Path) -> None:
     rc, rep, err = s.run("--stage", "audit", "--drafter", "claude", "--audit-phase", "report")
     check("A one inherited from a reviewer the order picked can be",
           rc == 7 and rep["auditor"] == "gemini", f"{rc} {rep} {err}")
+
+    s = implemented("a-committed", config={"reviewer": "codex"})
+    git(s.repo, "add", "impl.txt")
+    git(s.repo, "commit", "-qm", "by the host")
+    head = git(s.repo, "rev-parse", "HEAD")
+    rc, rep, err = s.run("--stage", "audit", "--drafter", "claude", CS_STUB_MATRIX="")
+    check("A a clean audit of work already committed ends clean, with no commit",
+          rc == 0 and rep["outcome"] == "audit-clean" and rep["commits"] == []
+          and git(s.repo, "rev-parse", "HEAD") == head, f"{rc} {rep} {err}")
+
+    # The implementer disputes a fix that was made in a second set of checkouts
+    # (codex) or in its own (claude): neither may stay in its worktree.
+    for auditor in ("codex", "claude"):
+        s = Scene(tmp, f"a-dispute-{auditor}")
+        s.run("--stage", "implement", "--implementer", "gemini", "--drafter", "claude")
+        wt = Path(s.state("impl-state")["repos"][0]["worktree"])
+
+        def content():
+            return {p.name: p.read_text() for p in wt.iterdir() if p.is_file() and p.name != ".git"}
+        before = content()
+        rc, rep, err = s.run("--stage", "audit", "--drafter", "claude", "--auditor", auditor,
+                             CS_AGY_FIX_CHECK="disagree")
+        fix = Path(rep.get("audit_fix_patch") or "/nonexistent")
+        check(f"A a disputed fix by {auditor} is not left in the implementer's worktree",
+              rc == 8 and rep["outcome"] == "audit-fix-disputed" and "diff --git" in fix.read_text()
+              and content() == before, f"{rc} {rep} {content()} {before} {err}")
 
     s = implemented("a-self", config={"reviewer": "codex"})
     rc, rep, _ = s.run("--stage", "audit", "--drafter", "claude", "--audit-phase", "report")
@@ -413,7 +497,11 @@ def preflights(tmp: Path) -> None:
           rc == 2 and rep["outcome"] == "host-sandbox-blocked" and "OUTSIDE" in rep["error"], rep)
     rc, rep, _ = s.run("--preflight", "--providers", "codex", plan=False, CS_CODEX_MODE="bwrap")
     check("F a sandbox that cannot start is named as such",
-          rc == 2 and rep["outcome"] == "host-sandbox-blocked", rep)
+          rc == 2 and rep["outcome"] == "host-sandbox-blocked"
+          and rep["error"].count("OUTSIDE") == 1, rep)
+    rc, rep, _ = s.run("--set-reviewer", "codex", "--set-reviewer-priority", "codex,gemini",
+                       plan=False)
+    check("F the two reviewer settings cannot be combined", rc == 2 and not rep, rep)
     rc, rep, _ = s.run("--preflight", "--providers", "codex", plan=False, CS_CODEX_MODE="badmodel")
     check("F any other failure stays the provider's own",
           rc == 2 and rep["outcome"] == "preflight-failed", rep)
@@ -444,15 +532,53 @@ def regressions(tmp: Path) -> None:
     for host in ("codex", "gemini"):
         s = Scene(tmp, f"r-verify-{host}", (host, "claude"), CS_STUB_MATRIX="",
                   CS_CLAUDE_MODE="verifyonce", CS_AGY_MODE="approve")
+        sid = f"seeded-claude-verify-{host}"
+        s.seed_claude_transcript(sid)
         (s.repo / "work.txt").write_text("done by hand\n")
         rc, rep, err = s.run("--verify", "--drafter", host, "--implementer", host,
-                             "--auditor", "claude")
+                             "--auditor", "claude", no_fork=False)
         fix = {"codex": "codex-verify-fix.txt", "gemini": "gemini-implemented.txt"}[host]
         files = git(s.repo, "show", "--name-only", "--format=", "HEAD").split()
         check(f"R --verify: {host} as host fixes in a copy, and the result is committed",
-              rc == 0 and rep["outcome"] == "verify-clean" and {fix, "work.txt"} <= set(files),
+              rc == 0 and rep["outcome"] == "verify-clean" and {fix, "work.txt"} <= set(files)
+              and {k for k, v in rep["usage"].items() if v} == {host, "claude"},
               f"{rc} {rep} {files} {err}")
+        check(f"R --verify ({host} host): ignores Claude transcript",
+              rep["forked_from_session"] is None
+              and all(sid not in c["args"] for c in s.calls()),
+              f"{rep} {s.calls()}")
         check("R nothing is left of the copy", s.workspaces() == [], s.workspaces())
+
+    for host in ("codex", "gemini"):
+        s = Scene(tmp, f"r-loop-{host}", (host, "claude"))
+        sid = f"seeded-claude-loop-{host}"
+        s.seed_claude_transcript(sid)
+        rc, rep, err = s.run("--drafter", host, no_fork=False)
+        check(f"R looping review ({host} host): revises plan, reaches consensus, "
+              "counts usage under host and claude",
+              rc == 0 and rep["outcome"] == "consensus" and rep["reviewer"] == "claude"
+              and "## Stub revision" in s.plan.read_text()
+              and {k for k, v in rep["usage"].items() if v} == {host, "claude"},
+              f"{rc} {rep} {err}")
+        check(f"R looping review ({host} host): ignores Claude transcript",
+              rep["forked_from_session"] is None
+              and all(sid not in c["args"] for c in s.calls()),
+              f"{rep} {s.calls()}")
+        rc, rep, err = s.run("--stage", "implement", "--record-implement",
+                             "--implementer", host, "--drafter", host, no_fork=False)
+        impl_state = s.state("impl-state")
+        check(f"R --record-implement ({host} host): impl-state session_id is None",
+              rc == 0 and "session_id" in impl_state and impl_state["session_id"] is None,
+              f"{rc} {rep} {impl_state} {err}")
+
+    s = Scene(tmp, "r-transcript-control", ("claude", "codex"))
+    sid = "seeded-claude-control-sid"
+    s.seed_claude_transcript(sid)
+    rc, rep, err = s.run("--stage", "implement", "--record-implement",
+                         "--implementer", "claude", "--drafter", "claude", no_fork=False)
+    check("R positive control: claude host discovers seeded Claude transcript",
+          rc == 0 and s.state("impl-state").get("session_id") == sid,
+          f"{rc} {rep} {s.state('impl-state')} {err}")
 
     s = Scene(tmp, "r-write", ("claude", "codex"), CS_CODEX_MODE="write")
     rc, rep, _ = s.run("--step", "--drafter", "claude")
