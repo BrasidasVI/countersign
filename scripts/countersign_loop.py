@@ -659,6 +659,9 @@ def build_review_prompt(plan_name: str, rules_text: str, brief_text: str = "",
         "(blocking and minor) AND open_questions is empty. If you have minor "
         'suggestions, verdict is "revise" and the drafter will address them.\n'
         "- Every objection must be concrete, actionable, and about the plan content.\n"
+        "- Do not try to read any .git directory or file: git metadata is not "
+        "available in this workspace, and the attempt is refused. Review the "
+        "working files.\n"
         "- Product and company-direction decisions (pricing, target users, scope, "
         "roadmap priorities, public commitments, vendor or cost commitments, legal "
         "or compliance posture) belong to the human, not to either agent. If the "

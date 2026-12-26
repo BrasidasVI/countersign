@@ -711,7 +711,7 @@ def main() -> None:
             env = ac.check_cli(["agy"], None, "high")
             check(f"check_cli fails on a version {label}", env.failures and needle in env.failures[0],
                   str(env.failures))
-    with use_run(FakeRun({"out": "1.5.26\n"}, models)):
+    with use_run(FakeRun({"out": "99.0.0\n"}, models)):
         env = ac.check_cli(["agy"], None, "high")
         check("a newer agy passes with a warning",
               env.failures == [] and "newer than the measured" in env.warnings[0], str(env))

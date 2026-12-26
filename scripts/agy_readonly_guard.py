@@ -106,6 +106,13 @@ DENY_TOOL_WRITE = "countersign write guard: this tool is not in its allowlist"
 DENY_OUTSIDE = "countersign reviewer may read only its review workspace"
 DENY_OUTSIDE_WRITE = "countersign write guard: target must stay inside the worktree"
 DENY_PROTECTED = "countersign write guard: target is a protected metadata or secret path"
+# agy's own permission layer refuses to read .git internals and, headless, cannot ask: the
+# refusal ends the whole turn with no output (measured on agy 1.5.31 with a read of
+# <workspace>/.git/HEAD, which this hook had allowed). A hook denial is only a tool error the
+# model reads and works around, so the reviewer is stopped here instead. It never needs .git:
+# the review is of the working files.
+DENY_GIT = ("countersign reviewer: .git internals are not readable in this workspace "
+            "(read the working files instead)")
 ALLOW = "countersign reviewer: read-only tool allowed"
 ALLOW_WRITE = "countersign write guard: workspace tool allowed"
 
@@ -205,6 +212,27 @@ def _is_protected_path(target: str, roots: list) -> bool:
     return False
 
 
+def _git_internal_paths(args, roots: list, base: str) -> list:
+    """Path-like argument values that point at or inside a .git directory or file."""
+    if not isinstance(args, dict) or not roots:
+        return []
+    hits = []
+    for value, target in _resolved_path_args(args, base):
+        if target is None:
+            continue
+        for root in roots:
+            try:
+                if os.path.commonpath((root, target)) != root:
+                    continue
+            except ValueError:
+                continue
+            rel = os.path.relpath(target, root).replace("\\", "/")
+            if any(part == ".git" for part in rel.split("/")):
+                hits.append(value)
+                break
+    return hits
+
+
 def _protected_write_paths(args, roots: list, base: str) -> list:
     if not isinstance(args, dict) or not roots:
         return []
@@ -266,6 +294,11 @@ def decide(raw: bytes, cwd: "str | None" = None, mode: str = "readonly") -> tupl
             prefix = DENY_OUTSIDE_WRITE if write_mode else DENY_OUTSIDE
             return "deny", f"{prefix}: {shown} is outside it", \
                 "outside", name, call
+        if not write_mode:
+            git = _git_internal_paths(call.get("args"), roots, roots[0])
+            if git:
+                shown = ", ".join(git[:3]) + ("..." if len(git) > 3 else "")
+                return "deny", f"{DENY_GIT}: {shown}", "protected", name, call
         if write_mode and name not in READONLY_TOOLS:
             protected = _protected_write_paths(call.get("args"), roots, roots[0])
             if protected:

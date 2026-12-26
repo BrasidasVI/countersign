@@ -505,7 +505,7 @@ def main() -> None:
                   and needle in str(rep.get("error")), f"rc={rc} {str(rep)[:200]}")
             check(f"  refused before the live call: {label}", scene.calls() == [])
         g12n = Scene(T, "g12-newer")
-        rc, rep, err = preflight(g12n, CS_AGY_VERSION="1.5.26")
+        rc, rep, err = preflight(g12n, CS_AGY_VERSION="99.0.0")
         check("a newer agy passes with a warning", rc == 0
               and any("newer than the measured" in w for w in rep.get("warnings", [])),
               f"rc={rc} {json.dumps(rep.get('warnings'))[:200]}")

@@ -261,6 +261,37 @@ def main() -> None:
         rc, out = call_write(payload("read_file", {"Path": "countersign/plan.md"}), ws)
         check("write mode allows reading countersign/plan.md", rc == 0 and out["decision"] == "allow", str(out))
 
+    # agy's own permission layer refuses .git reads and, headless, that ends the whole turn with no
+    # output. The reviewer must get an ordinary hook denial instead (measured on agy 1.5.31).
+    with tempfile.TemporaryDirectory(prefix="agy-guard-git-") as td:
+        ws = Path(td) / "ws"
+        (ws / "repo" / ".git").mkdir(parents=True)
+        (ws / "repo" / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (ws / "repo" / ".gitignore").write_text("x\n", encoding="utf-8")
+        (ws / "repo" / "README.md").write_text("hello\n", encoding="utf-8")
+        (ws / ".git").write_text("gitdir: /elsewhere\n", encoding="utf-8")
+        for tool, target, label in (
+            ("read_file", "repo/.git/HEAD", "read repo/.git/HEAD"),
+            ("read_file", ".git/HEAD", "read workspace-root .git/HEAD"),
+            ("read_file", ".git", "read a .git pointer file"),
+            ("list_dir", "repo/.git", "list repo/.git"),
+            ("view_file", str(ws / "repo" / ".git" / "HEAD"), "read .git/HEAD by absolute path"),
+        ):
+            rc, out, _, _ = call({"toolCall": {"name": tool, "args": {"Path": target}, "id": "1"},
+                                  "cwd": str(ws), "workspacePaths": [str(ws)]}, ws)
+            check(f"readonly guard denies: {label}", rc == 0 and out and out["decision"] == "deny"
+                  and "countersign reviewer: .git internals" in out["reason"], str(out))
+        for target, label in (("repo/.gitignore", "a .gitignore"), ("repo/README.md", "a normal file")):
+            rc, out, _, _ = call({"toolCall": {"name": "read_file", "args": {"Path": target}, "id": "1"},
+                                  "cwd": str(ws), "workspacePaths": [str(ws)]}, ws)
+            check(f"readonly guard still allows {label}", rc == 0 and out and out["decision"] == "allow",
+                  str(out))
+        d = guard.decide(json.dumps({"toolCall": {"name": "read_file", "args": {"Path": "repo/.git/HEAD"},
+                                                  "id": "1"}, "cwd": str(ws), "workspacePaths": [str(ws)]}).encode(),
+                         mode="readonly")
+        check(".git denial is category 'protected' (an expected denial, not a misconfiguration)",
+              d[0] == "deny" and d[2] == "protected", str(d))
+
     print(failures and f"\n{len(failures)} FAILURE(S): {failures}" or "\nALL SCENARIOS PASS")
     sys.exit(1 if failures else 0)
 

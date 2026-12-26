@@ -74,11 +74,13 @@ from zcode_common import (  # noqa: E402
     log,
 )
 
-# The version every behaviour here was measured on. Older is refused (hook
-# failure handling changed in 1.5.25; the default agent mode in 1.5.7), newer
-# is warned about, because `agy` updates itself in the background.
+# Older than AGY_MIN_VERSION is refused (hook failure handling changed in
+# 1.5.25; the default agent mode in 1.5.7). Newer than MEASURED_VERSION is
+# warned about, because `agy` updates itself in the background. Raise
+# MEASURED_VERSION only after the test suite and a live `--preflight` pass on
+# that version (1.6.3: 2026-12-23, live write attempt denied by the hook).
 AGY_MIN_VERSION = (1, 5, 25)
-MEASURED_VERSION = "1.5.25"
+MEASURED_VERSION = "1.6.3"
 
 DEFAULT_EFFORT = "high"
 EFFORTS = ("low", "medium", "high", "xhigh")
@@ -531,10 +533,10 @@ def check_cli(cmd: list, model_setting: Optional[str], effort: str,
         env.version = agy_version(cmd, cwd)
         if env.version < AGY_MIN_VERSION:
             env.failures.append(
-                f"agy {'.'.join(map(str, env.version))} is older than {MEASURED_VERSION}, the "
-                "version countersign measured (hook failure handling and the default agent "
-                "mode changed in recent releases) - update it (`agy update`)")
-        elif env.version > AGY_MIN_VERSION:
+                f"agy {'.'.join(map(str, env.version))} is older than "
+                f"{'.'.join(map(str, AGY_MIN_VERSION))}, the oldest version countersign supports "
+                "(hook failure handling and the default agent mode changed) - update it (`agy update`)")
+        elif env.version > tuple(map(int, MEASURED_VERSION.split("."))):
             env.warnings.append(
                 f"agy {'.'.join(map(str, env.version))} is newer than the measured "
                 f"{MEASURED_VERSION}: behaviours the Gemini reviewer relies on may have changed")
