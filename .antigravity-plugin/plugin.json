@@ -1,5 +1,5 @@
 {
   "name": "countersign",
-  "version": "0.14.0",
+  "version": "0.14.1",
   "description": "Plan review by a second AI provider, role-routed implementation and deliberative audit. Claude, Codex, Gemini and GLM can each take any role, from Claude Code, Codex or Antigravity. Every stage is opt-in; nobody audits their own work."
 }

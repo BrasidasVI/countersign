@@ -2090,20 +2090,42 @@ def build_verify_fix_prompt(intent_text: str, objections_json: str,
     return base
 
 
-def build_commit_message(intent_path: Path, intent_text: str, minors: list) -> str:
+def without_local_paths(text: str, own_repo: Optional[Path], repos: list = ()) -> str:
+    """`text` with this machine's folders taken out: a commit can be public.
+    Paths in the plan's repository become relative to it, those in another
+    linked one start with its name, and any other below home starts with ~."""
+    swaps = {str(Path(r).resolve()): Path(r).name + "/" for r in repos}
+    if own_repo is not None:
+        swaps[str(Path(own_repo).resolve())] = ""
+    for root in sorted(swaps, key=len, reverse=True):
+        text = text.replace(root + os.sep, swaps[root])
+        # the folder itself, not a longer name that starts the same
+        text = re.sub(re.escape(root) + r"(?![\w-])", lambda m: Path(m.group(0)).name, text)
+    for home in {str(Path.home()), str(Path.home().resolve())}:
+        if home != os.sep:
+            text = re.sub(re.escape(home) + r"(?![\w-])", "~", text)
+    return text
+
+
+def build_commit_message(intent_path: Path, intent_text: str, minors: list,
+                         repos: list = ()) -> str:
     title = None
     for ln in intent_text.splitlines():
         if ln.startswith("#"):
             title = re.sub(r"^#+\s*", "", ln).strip()
             break
     lines = [title or f"Implement: {intent_path.stem}", ""]
-    lines.append(f"Implements the countersign-verified intent doc: {intent_path}")
+    own = _git_repo_root(intent_path.parent)
+    intent_path = intent_path.resolve()
+    name = (intent_path.relative_to(own.resolve()).as_posix()
+            if own and intent_path.is_relative_to(own.resolve()) else intent_path.name)
+    lines.append(f"Implements the countersign-verified intent doc: {name}")
     for ob in minors:
         point = str(ob.get("point", "")).strip()
         if point:
             lines.append(f"- reviewer minor: {point}")
     lines.append(COMMIT_TRAILER)
-    return "\n".join(lines)
+    return without_local_paths("\n".join(lines), own, repos)
 
 
 def _merge_batch_verdicts(verdicts: list[Verdict]) -> Verdict:
@@ -2470,7 +2492,7 @@ def run_verify(cfg: Config, report: RunReport) -> int:
         report.implement_refused = True
         report.branch_blocked_repos = [str(t) for t, _ in blocked]
         return EXIT_BLOCKED_ON_BRANCH
-    message = build_commit_message(cfg.plan_path, intent_text, minors_total)
+    message = build_commit_message(cfg.plan_path, intent_text, minors_total, cfg.link_repos)
     commits = []
     for r in touched:
         repo = r["repo"]

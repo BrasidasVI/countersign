@@ -543,6 +543,9 @@ def regressions(tmp: Path) -> None:
               rc == 0 and rep["outcome"] == "verify-clean" and {fix, "work.txt"} <= set(files)
               and {k for k, v in rep["usage"].items() if v} == {host, "claude"},
               f"{rc} {rep} {files} {err}")
+        body = git(s.repo, "log", "-1", "--format=%B")
+        check(f"R --verify ({host} host): the commit message has no local path",
+              "countersign: verified" in body and str(tmp) not in body, body)
         check(f"R --verify ({host} host): ignores Claude transcript",
               rep["forked_from_session"] is None
               and all(sid not in c["args"] for c in s.calls()),

@@ -250,6 +250,31 @@ def main() -> None:
         check("audit-state round-trip", pr.load_audit_state(h)["phase"] == "verified")
         check("audit-lessons written", (h / "audit-lessons.json").is_file())
 
+    print("scenario: commit messages carry no local paths")
+    with tempfile.TemporaryDirectory(prefix="cs-msg-") as td:
+        import subprocess
+        home, saved = Path(td).resolve() / "someone", os.environ.get("HOME")
+        app, api = home / "code" / "app", home / "code" / "api"
+        for r in (app / "docs", api):
+            r.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(app)], check=True)
+        os.environ["HOME"] = str(home)
+        try:
+            msg = cl.build_commit_message(app / "docs" / "plan.md", "# Title\n", [
+                {"point": f"{app}/a.py:3 and {api}/b.py:4 differ from {home}/notes.txt"},
+                {"point": f"{app}-old/c.py is stale, {app} is not"}], [app, api])
+        finally:
+            if saved is None:
+                del os.environ["HOME"]
+            else:
+                os.environ["HOME"] = saved
+        check("the plan is named relative to its repository",
+              "intent doc: docs/plan.md\n" in msg, msg)
+        check("reviewer notes are cleaned too",
+              "a.py:3 and api/b.py:4 differ from ~/notes.txt" in msg
+              and "~/code/app-old/c.py is stale, app is not" in msg, msg)
+        check("nothing of the home folder is left", str(home) not in msg and "someone" not in msg, msg)
+
     print(failures and f"\n{len(failures)} FAILURE(S): {failures}" or "\nALL SCENARIOS PASS")
     sys.exit(1 if failures else 0)
 

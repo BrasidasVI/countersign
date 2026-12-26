@@ -154,7 +154,7 @@ def _commit_touched_repos(cl, cfg, report, repos: list, intent_text: str,
         return cl.EXIT_CONSENSUS
     if _guard_branches(cl, [r["repo"] for r in touched], report, "commit"):
         return cl.EXIT_BLOCKED_ON_BRANCH
-    message = cl.build_commit_message(cfg.plan_path, intent_text, minors)
+    message = cl.build_commit_message(cfg.plan_path, intent_text, minors, repos)
     commits = []
     for r in touched:
         repo = r["repo"]
