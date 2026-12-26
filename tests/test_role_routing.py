@@ -71,6 +71,7 @@ def main() -> None:
     for alias, expected in (
         ("claude", "claude"), ("Claude-Code", "claude"), ("anthropic", "claude"),
         ("gemini", "gemini"), ("Google", "gemini"), ("antigravity", "gemini"), ("agy", "gemini"),
+        ("codex", "codex"), ("openai", "codex"), ("ChatGPT", "codex"), ("gpt", "codex"),
         ("glm", "glm"), ("zcode", "glm"), ("z.ai", "glm"), ("zai", "glm"),
         ("drafter", "claude"), ("author", "claude"), ("planner", "claude"),
         ("reviewer", "gemini"),
@@ -106,13 +107,88 @@ def main() -> None:
           auditor("anthropic", implementer="gemini", drafter="claude", plan_reviewer="gemini") == "claude")
     check("claude implemented + claude self-reviewed -> falls back to non-claude auditor (gemini)",
           auditor(None, implementer="claude", drafter="claude", plan_reviewer="claude") == "gemini")
-    for same in ("claude", "gemini", "glm"):
+    for same in ("claude", "gemini", "glm", "codex"):
         must_fail(f"hard refusal when implementer == auditor ({same})",
                   lambda s=same: auditor(s, implementer=s, drafter="claude", plan_reviewer="gemini"),
                   needle="invalid role pairing")
     must_fail("hard refusal through company alias ('google' auditing 'gemini')",
               lambda: auditor("google", implementer="gemini", drafter="claude", plan_reviewer="gemini"),
               needle="invalid role pairing")
+
+    print("scenario 2b: the reviewer, host by host")
+    for host, up, want in (("claude", ("gemini",), "gemini"), ("claude", ("codex",), "codex"),
+                           ("claude", ("gemini", "codex"), "ask"), ("codex", ("claude",), "claude"),
+                           ("codex", ("claude", "gemini"), "ask"),
+                           ("gemini", ("claude", "codex"), "ask"), ("claude", (), "no-provider")):
+        try:
+            got = selection.select_reviewer(flag=None, state={}, section={}, drafter=host,
+                                            checks=Checks(host, *up)).name
+        except selection.NoChoice as e:
+            got = "ask" if e.outcome == "needs-provider-choice" else e.outcome
+        check(f"{host} hosts with {', '.join(up) or 'nobody'} -> {want}", got == want, got)
+
+    print("scenario 2c: each step of the auditor rule")
+
+    def pick(**kw):
+        args = dict(flag=None, state={}, implementer="claude", drafter="claude", section={},
+                    reviewer_flag=None, review_state={}, checks=Checks("claude", "gemini", "codex"))
+        c = selection.select_auditor(**{**args, **kw})
+        return c.name, c.source, c.pinned
+
+    check("1 named: explicit, pinned", pick(flag="openai") == ("codex", "explicit", True))
+    check("2 an audit in progress keeps its auditor, source and pin",
+          pick(state={"auditor": "codex", "phase": "report", "auditor_source": "priority",
+                      "auditor_pinned": False}) == ("codex", "priority", False))
+    check("2 a finished one does not",
+          pick(state={"auditor": "codex", "phase": "verified"},
+               section={"reviewer": "gemini"})[0] == "gemini")
+    check("3 somebody else implemented: the host", pick(implementer="codex")
+          == ("claude", "host", True))
+    for source, pinned in (("explicit", True), ("config", True), ("priority", False),
+                           ("implied", False)):
+        check(f"4 the host implemented: the plan's reviewer ({source})",
+              pick(review_state={"reviewer": "gemini", "reviewer_source": source})
+              == ("gemini", "inherited", pinned))
+    check("5 countersign.reviewer", pick(section={"reviewer": "codex"})
+          == ("codex", "config", True))
+    check("5 skipped in the implementer's family, then 6 the priority order",
+          pick(section={"reviewer": "claude", "reviewer_priority": ["claude", "gemini"]})
+          == ("gemini", "priority", False))
+    check("7 the only one left", pick(checks=Checks("claude", "codex"))
+          == ("codex", "implied", False))
+    try:
+        pick()
+        check("7 several: ask for the auditor", False)
+    except selection.NoChoice as e:
+        check("7 several: ask for the auditor",
+              e.role == "auditor" and sorted(e.candidates) == ["codex", "gemini"])
+
+    print("scenario 2d: the sign-in checks")
+    import countersign_loop as cl
+    import os
+    with tempfile.TemporaryDirectory(prefix="cs-hook-") as td:
+        old = {k: os.environ.get(k) for k in ("PATH", "HOME")}
+        os.environ.update(PATH=td, HOME=td)
+        try:
+            slow = Path(td) / "codex"
+            slow.write_text("#!/bin/sh\n/bin/sleep 30\n")
+            (Path(td) / "zcode").write_text("#!/bin/sh\n")
+            for f in (slow, Path(td) / "zcode"):
+                f.chmod(0o755)
+            real, providers.quick_run.__kwdefaults__["timeout"] = (
+                providers.quick_run.__kwdefaults__["timeout"], 1)
+            status = providers.HookChecks(cl).run()
+            providers.quick_run.__kwdefaults__["timeout"] = real
+            check("a check that hangs counts as not hooked up, with the reason",
+                  not status["codex"].ok and "no answer within" in status["codex"].reason,
+                  status["codex"].reason)
+            if not Path("/opt/ZCode/resources/glm/zcode.cjs").exists():
+                check("the ZCode desktop app alone is not a headless GLM",
+                      not status["glm"].ok and "desktop app" in status["glm"].reason,
+                      status["glm"].reason)
+            check("nothing installed is said so", not status["claude"].installed)
+        finally:
+            os.environ.update({k: v for k, v in old.items() if v is not None})
 
     print("scenario 3: Conductor check-in brief & delta_vs_prior")
     b1 = pr.build_conductor_brief(

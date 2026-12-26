@@ -706,6 +706,19 @@ def implement_targets(cl, cfg, report, targets: list, usage_by_agent: dict) -> i
     return cl.EXIT_CONSENSUS
 
 
+def _unfinished(impl_state: Optional[dict], report) -> bool:
+    """True when the recorded implementation pass failed. What it left in its
+    worktree is half done, or was written by a pass that broke the rules."""
+    outcome = (impl_state or {}).get("outcome")
+    if (impl_state or {}).get("mode") != "worktree" or outcome in (None, "done"):
+        return False
+    report.outcome = "error"
+    report.error = (f"the last implementation pass did not finish ({outcome}): re-run "
+                    "--stage implement first, nothing is applied or audited")
+    log(f"ERROR {report.error}")
+    return True
+
+
 def run_implement_stage(cl, cfg, report) -> int:
     """Opt-in Stage 2: implement the plan (or record/apply an implementation)."""
     usage_by_agent = providers.new_usage()
@@ -747,6 +760,8 @@ def run_implement_stage(cl, cfg, report) -> int:
             report.outcome = "error"
             report.error = "no isolated-worktree implementation recorded in impl-state.json"
             log(f"ERROR {report.error}")
+            return cl.EXIT_ERROR
+        if _unfinished(impl_state, report):
             return cl.EXIT_ERROR
         owner_repos = [Path(r["repo"]) for r in impl_state.get("repos") or []]
         if _guard_branches(cl, owner_repos, report, "apply"):
@@ -1021,6 +1036,8 @@ def run_audit_stage(cl, cfg, report) -> int:
     else:
         start_phase = "report"
 
+    if _unfinished(impl_state, report):
+        return cl.EXIT_ERROR
     per_repo, is_worktree_mode = _collect_audit_diffs(cl, cfg, repos, impl_state)
     touched_diffs = [r for r in per_repo if r["diff"].strip()]
     if not touched_diffs and start_phase == "report":

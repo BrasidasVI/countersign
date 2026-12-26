@@ -24,10 +24,10 @@ from __future__ import annotations
 
 import os
 import re
-import signal
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,15 +35,24 @@ from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agy_client  # noqa: E402
+import codex_client  # noqa: E402
 import workspaces  # noqa: E402
 from schemas import (  # noqa: E402
     AUDIT_DELIBERATION_RESPONSE_SCHEMA,
     DELIBERATION_SCHEMA,
     FIX_CHECK_SCHEMA,
 )
-from zcode_common import OrchestratorError, log, zcode_api_key  # noqa: E402
+from zcode_common import (  # noqa: E402
+    OrchestratorError,
+    kill_tree,
+    log,
+    zcode_api_key,
+)
 
 HOOK_CHECK_TIMEOUT_SECS = 10
+# After these nothing resumes from a review checkout, so it is removed.
+TERMINAL_OUTCOMES = ("consensus", "conductor-ended", "verify-clean", "audit-clean",
+                     "audit-verified", "implement-done", "replaced")
 
 
 # --------------------------------------------------------------------------
@@ -115,21 +124,6 @@ def quick_run(cmd: list, *, timeout: float = HOOK_CHECK_TIMEOUT_SECS, env_drop=(
         kill_tree(proc)
         raise OrchestratorError(f"no answer within {timeout:g}s")
     return proc.returncode, out or "", err or ""
-
-
-def kill_tree(proc) -> None:
-    """Kill a process started with start_new_session, and its children."""
-    try:
-        if os.name != "nt":
-            os.killpg(proc.pid, signal.SIGKILL)
-        else:
-            proc.kill()
-    except (ProcessLookupError, PermissionError):
-        pass
-    try:
-        proc.communicate(timeout=5)
-    except (subprocess.TimeoutExpired, ValueError, OSError):
-        pass
 
 
 # --------------------------------------------------------------------------
@@ -571,6 +565,238 @@ class GlmProvider(Provider):
         return self.cl.zcode_preflight(self.cfg, report, probe_dir)
 
 
+class CodexProvider(Provider):
+    name = "codex"
+    label = "Codex"
+    family = "openai"
+    aliases = ("codex", "codex-cli", "openai", "gpt", "chatgpt")
+    usage_key = "codex"
+    max_rate_limit_retries = codex_client.CODEX_MAX_RETRIES
+    isolated = True
+
+    def __init__(self, cl, cfg):
+        super().__init__(cl, cfg)
+        self.ws = None               # the review checkout, once prepared
+        self.repos: list = []
+        self.owned = True
+        self.calls = self.commands = 0
+        self.sessions: list = []
+        self.sandboxes: list = []
+        self.notes: list = []
+        self.edit_root: Optional[str] = None
+        self._version: Optional[str] = None
+
+    @classmethod
+    def locate(cls, cl, override, dry_run=False):
+        return codex_client.resolve_codex_cmd(override, dry_run)
+
+    @classmethod
+    def hooked_up(cls, cl, override=None):
+        try:
+            cmd = cls.locate(cl, override)
+        except OrchestratorError:
+            return HookStatus(False, False, "the Codex CLI is not installed "
+                                            "(https://developers.openai.com/codex/cli)")
+        rc, out, err = quick_run(cmd + ["login", "status"], env_drop=codex_client.env_drop())
+        if rc == 0:
+            return HookStatus(True, True, "signed in")
+        if looks_host_sandbox_blocked(f"{out}\n{err}"):
+            return HookStatus(True, False, f"the sign-in check failed: {HOST_SANDBOX_ADVICE}")
+        return HookStatus(True, False, "installed, not signed in - run `codex login`")
+
+    @property
+    def cmd(self):
+        return self.cfg.codex_cmd
+
+    def resolve(self):
+        if not self.cfg.codex_cmd:
+            self.cfg.codex_cmd = self.locate(self.cl, self.override(), self.cfg.dry_run)
+        return self.cfg.codex_cmd
+
+    def _note(self, text: str) -> None:
+        if text not in self.notes:
+            self.notes.append(text)
+            log(f"codex: {text}")
+
+    def _check_version(self) -> None:
+        if self._version is None:
+            self._version = self.version() or ""
+            log(f"codex: version {self._version or 'unknown'} "
+                f"(measured on {codex_client.MEASURED_VERSION})")
+            warning = codex_client.version_warning(self._version)
+            if warning:
+                self._note(warning)
+
+    def open(self, repos: list, root: Optional[Path] = None) -> None:
+        """Check the CLI out, then the repositories. No model usage."""
+        if self.ws is not None:
+            return
+        status = self.hooked_up(self.cl, self.override())
+        if not status.ok:
+            raise OrchestratorError(f"Codex cannot run: {status.reason}")
+        self._check_version()
+        self.repos = [Path(r).resolve() for r in repos]
+        self.owned = root is None
+        ws = (workspaces.ReviewWorkspace(root) if root is not None else
+              workspaces.ReviewWorkspace.for_run(self.cl.checkout_key(self.cfg), prefix="codex"))
+        ws.RECORD_PREFIX = "codex"
+        self.ws = ws
+        for note in ws.ensure(self.repos):
+            log(f"codex review workspace: {note}")
+        leaked = ws.read_only_proof()
+        if leaked:
+            raise OrchestratorError(
+                "the Codex review workspace is not read-only on disk - a write succeeded at "
+                + ", ".join(leaked)
+                + " (a filesystem that ignores permissions, or countersign running as root)")
+
+    def ready(self, report):
+        self.open(self.cl.checkout_repos(self.cfg))
+
+    def prepare(self, docs=(), attach=None, attach_label="DOCUMENT"):
+        if self.cfg.dry_run:
+            return Prepared()
+        self.ready(None)
+        files = [*docs, *([attach] if attach is not None else [])]
+        return Prepared(refs={str(f): self.ws.place(f) for f in files})
+
+    def _workspace_note(self) -> str:
+        names = ", ".join(w.name for w in self.ws.worktrees.values())
+        where = (f"The repositories are checked out here under their own names ({names}) at "
+                 "their committed revision: check the document's assumptions against the code and "
+                 "cite file:line. " if names else
+                 "It holds only the documents named above, no repository. ")
+        return ("\n\nWorkspace: this directory is a read-only checkout prepared for this task. "
+                + where + "Paths named above are relative to this directory. You may run "
+                "read-only shell commands inside it (ls, rg, sed -n, git-free reads). Do not try to "
+                "change, create or delete any file, and do not look outside this directory.")
+
+    def _call(self, prompt: str, *, sandbox: str, workspace: Path, session: Optional[str],
+              schema: Optional[dict], timeout: Optional[int], guard=None) -> AgentResult:
+        """A turn, with one retry of a short rate limit and a fresh session
+        when the recorded one is gone. `guard` runs it between snapshots."""
+        cfg = self.cfg
+        retries = min(cfg.max_retries, self.max_rate_limit_retries)
+        attempt = 0
+        while True:
+            def turn():
+                return codex_client.call_codex(
+                    prompt, cmd=self.resolve(), workspace=workspace, sandbox=sandbox,
+                    schema=schema, session=session, model=cfg.codex_model,
+                    effort=cfg.codex_effort, timeout=timeout or cfg.timeout)
+            self.calls += 1
+            res = guard(turn) if guard else turn()
+            self.commands += res.commands
+            if res.session_id and res.session_id not in self.sessions and res.ok:
+                self.sessions.append(res.session_id)
+            if sandbox not in self.sandboxes:
+                self.sandboxes.append(sandbox)
+            u = res.usage
+            log(f"codex: {u.get('input_tokens', 0):,} in / {u.get('output_tokens', 0):,} out; "
+                f"{res.commands} command(s) in {res.seconds:.0f}s"
+                + (f" [{res.failure or 'failed'}]" if not res.ok else ""))
+            if not res.ok and res.failure == "session-lost" and session:
+                self._note(f"Codex no longer has the session {session}: this round starts a "
+                           "fresh one")
+                session = None
+                continue
+            if not (res.rate_limited and attempt < retries):
+                break
+            delay = codex_client.retry_delay(res, cfg.retry_base_delay)
+            if delay is None:
+                break
+            attempt += 1
+            log(f"codex: rate/quota limited, waiting {delay:.0f}s (retry {attempt}/{retries})")
+            time.sleep(delay)
+        if not res.ok and (res.failure == "sandbox" or (
+                host_sandbox_env() and (res.failure == "network"
+                                        or looks_host_sandbox_blocked(res.stderr)))):
+            res.stderr = f"{res.stderr} - {HOST_SANDBOX_ADVICE}"
+            res.failure = "host-sandbox-blocked"
+        return AgentResult(
+            ok=res.ok, text=res.text, session_id=res.session_id, usage=res.usage,
+            stderr=res.stderr, rate_limited=res.rate_limited, retries=attempt,
+            model=cfg.codex_model, failure=res.failure, reset_at=res.reset_at,
+            quota_note=((f"the ChatGPT plan's Codex windows (resets {res.reset_at})"
+                         if res.reset_at else "the ChatGPT plan's Codex windows")
+                        if res.rate_limited else ""))
+
+    def read(self, prompt, *, cwd=None, session=None, prepared=None, schema=None,
+             timeout=None, fork=False):
+        self.ready(None)
+        ignore = [self.cfg.history_dir]
+
+        def guarded(turn):
+            if not self.ws.is_locked():
+                self.ws.lock()
+            before = self.ws.snapshot(self.repos, ignore=ignore)
+            res = turn()
+            moved = self.ws.changed(before, self.ws.snapshot(self.repos, ignore=ignore))
+            if moved:
+                saved = self.ws.save_diff(self.cfg.history_dir, f"call{self.calls:02d}")
+                res.ok, res.rate_limited, res.failure = False, False, "repo-change"
+                res.stderr = ("Codex changed a checkout it must not touch - this round is void "
+                              "and nothing it said counts: " + "; ".join(moved[:8])
+                              + (f" (record: {saved})" if saved else ""))
+            return res
+
+        return self._call(prompt + self._workspace_note(), sandbox="read-only",
+                          workspace=self.ws.root, session=session, schema=schema,
+                          timeout=timeout, guard=guarded)
+
+    def write_workspace(self, prefix: str, key_parts: list):
+        return workspaces.WriteWorkspace.for_run(f"codex-{prefix}", key_parts)
+
+    def edit(self, prompt, *, worktrees, workspace=None, session=None, timeout=None,
+             kind="impl", report=None):
+        """One pass at the workspace root, which holds every checkout. The
+        sandbox confines writes to it and keeps the network off; the caller
+        (pipeline_stages._run_isolated_edit) proves the owner's side untouched."""
+        if workspace is None:
+            raise OrchestratorError("a Codex edit pass requires an isolated WriteWorkspace")
+        self._check_version()
+        self.edit_root = str(workspace.root)
+        workspace.lock()
+        return self._call(prompt, sandbox="workspace-write", workspace=workspace.root,
+                          session=session, schema=None, timeout=timeout)
+
+    def finish(self, report, outcome):
+        for note in self.notes:
+            if note not in report.warnings:
+                report.warnings.append(note)
+        kept = None
+        if self.ws is not None and self.owned and self.ws.root.exists():
+            # only a session that can be resumed is worth keeping a checkout for
+            if self.sessions and outcome not in TERMINAL_OUTCOMES:
+                kept = str(self.ws.root)
+                log(f"codex review workspace kept at {kept} (a re-run resumes the session "
+                    "there; delete the directory if you will not re-run)")
+            else:
+                left = self.ws.remove()
+                log("codex review workspace removed" + (f" ({'; '.join(left)})" if left else ""))
+        if self.calls or self._version is not None:
+            model = self.cfg.codex_model or "Codex default"
+            report.codex = {
+                "version": self._version or None, "model": self.cfg.codex_model,
+                "effort": self.cfg.codex_effort,
+                "session": self.sessions[-1] if self.sessions else None,
+                "sessions": list(self.sessions), "sandbox": list(self.sandboxes),
+                "workspace": kept or self.edit_root, "calls": self.calls,
+                "commands": self.commands, "notes": list(self.notes)}
+            report.agent_models.setdefault("codex", f"codex (model: {model})")
+        self.ws = None
+
+    def cleanup_review(self):
+        ws = workspaces.ReviewWorkspace.for_run(self.cl.checkout_key(self.cfg), prefix="codex")
+        _drop_kept_checkout(ws, self.name, self.cl.checkout_repos(self.cfg))
+
+    def checkout_names(self):
+        return ({w.name: Path(r).name for r, w in self.ws.worktrees.items()} if self.ws else {})
+
+    def probe(self, report, probe_dir):
+        return self.cl.codex_preflight(self.cfg, report, probe_dir)
+
+
 def _drop_kept_checkout(ws, name: str, repos: list) -> None:
     if not ws.root.exists():
         return
@@ -584,7 +810,7 @@ def _drop_kept_checkout(ws, name: str, repos: list) -> None:
 
 
 # The table, in the order messages list the providers.
-ADAPTERS = {p.name: p for p in (GlmProvider, GeminiProvider, ClaudeProvider)}
+ADAPTERS = {p.name: p for p in (GlmProvider, GeminiProvider, ClaudeProvider, CodexProvider)}
 
 
 def adapter(name: str):

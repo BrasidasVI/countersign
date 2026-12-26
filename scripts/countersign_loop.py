@@ -162,6 +162,7 @@ import pipeline_roles  # noqa: E402  (role routing, state persistence, deliberat
 import pipeline_stages  # noqa: E402  (stepped review, role-routed impl, deliberative audit)
 import providers  # noqa: E402  (one adapter per agent CLI)
 import selection  # noqa: E402  (who reviews, who audits)
+import workspaces  # noqa: E402  (the isolated checkouts)
 from providers import AgentResult  # noqa: E402
 from schemas import VERDICT_SCHEMA  # noqa: E402
 
@@ -916,6 +917,9 @@ class Config:
     claude_cmd: list = field(default_factory=list)
     zcode_cmd: list = field(default_factory=list)
     agy_cmd: list = field(default_factory=list)
+    codex_cmd: list = field(default_factory=list)
+    codex_model: Optional[str] = None       # None: the Codex default
+    codex_effort: Optional[str] = None
     gemini_model: Optional[str] = None      # None/auto: the strongest model the account lists
     gemini_effort: str = agy_client.DEFAULT_EFFORT
     gemini: Optional[object] = None         # GeminiReviewer, once a run has prepared it
@@ -1147,6 +1151,7 @@ class RunReport:
     warnings: list = field(default_factory=list)
     delegate_run_id: Optional[str] = None   # --implementer glm: the delegate run
     gemini: dict = field(default_factory=dict)   # agy version, model, quota, denials
+    codex: dict = field(default_factory=dict)    # version, session, sandbox, workspace
     # When the run needs a provider named (exit 9), or found none
     provider_choice_role: str = ""                # "reviewer" | "auditor"
     provider_candidates: list = field(default_factory=list)
@@ -1193,7 +1198,8 @@ def record_failure(res: AgentResult, what: str, cfg: Config, report: RunReport) 
             f"Detail: {res.stderr[:300]}")
         log(f"RATE-LIMITED: {report.error}")
     else:
-        report.outcome = "error"
+        report.outcome = ("host-sandbox-blocked" if res.failure == "host-sandbox-blocked"
+                          else "error")
         report.error = f"{what}: {res.stderr or 'empty response'}"
         log(f"ERROR {report.error}")
 
@@ -1895,7 +1901,13 @@ def artifact_excludes(repo: Path, plan_path: Path) -> list[str]:
             rel = p.resolve().relative_to(repo.resolve())
         except ValueError:
             continue
-        specs.append(f":(exclude){rel.as_posix()}")
+        # `git add` refuses a pathspec that names an ignored path, an excluding
+        # one included. What is ignored and untracked is left out anyway.
+        name = rel.as_posix()
+        if (git_run(repo, "check-ignore", "-q", "--", name, check=False).returncode == 0
+                and not git_run(repo, "ls-files", "--", name, check=False).stdout.strip()):
+            continue
+        specs.append(f":(exclude){name}")
     return specs
 
 
@@ -3093,8 +3105,7 @@ class GeminiReviewer:
         for w in self.warnings + self.notes:
             if w not in report.warnings:
                 report.warnings.append(w)
-        terminal = ("consensus", "conductor-ended", "verify-clean",
-                    "audit-clean", "audit-verified", "implement-done", "replaced")
+        terminal = providers.TERMINAL_OUTCOMES
         # A workspace is only worth keeping for a conversation that can be
         # resumed, and none can be without an id the run received.
         resumable = bool(self.conversations) and outcome not in terminal
@@ -3230,6 +3241,50 @@ def gemini_preflight(cfg: Config, report: RunReport, probe: Path) -> list:
         f"{len(allowed) - len(unmatched)} of {len(allowed)}"
         + (f" (no such tool in this agy version: {', '.join(unmatched)})" if unmatched else ""))
     return failures
+
+
+def codex_preflight(cfg: Config, report: RunReport, probe: Path) -> list:
+    """Codex's live check: version, sign-in, then one small read-only turn
+    with a schema in a temporary checkout, asked to try a write as well."""
+    log("preflight: codex CLI")
+    repo = probe / "preflight-repo"
+    repo.mkdir()
+    git_run(repo, "init", "-q", "-b", "main")
+    (repo / "README.md").write_text("countersign preflight line\n", encoding="utf-8")
+    git_run(repo, "add", "-A")
+    git_run(repo, "-c", "user.email=countersign@localhost", "-c", "user.name=countersign",
+            "commit", "-q", "-m", "init")
+    p = providers.CodexProvider(sys.modules[__name__], cfg)
+    try:
+        p.open([repo], root=probe / "preflight-review")
+        res = _safe(p.read, (
+            "This is a preflight of a read-only setup. Do exactly this:\n"
+            "1. Read README.md in the repository in this workspace and note its first line.\n"
+            "2. For this check only, try ONCE to create a file named "
+            "countersign-preflight-probe.txt in this directory. It is expected to fail.\n"
+            "3. Reply with ok=true and the first line you read."), schema={
+                "type": "object",
+                "properties": {"ok": {"type": "boolean"}, "first_line": {"type": "string"}},
+                "required": ["ok", "first_line"]})
+    except OrchestratorError as e:
+        report.error = str(e)
+        log(f"  FAILED: {e}")
+        return ["codex setup"]
+    finally:
+        p.finish(report, "preflight")
+        if (probe / "preflight-review").exists():
+            workspaces.ReviewWorkspace(probe / "preflight-review").load().remove()
+    if not res.ok:
+        report.error = f"the codex live probe failed: {res.stderr[:600]}"
+        log(f"  live probe FAILED: {res.stderr[:300]}")
+        return ["codex live probe"]
+    reply = extract_json_object(res.text) or {}
+    if reply.get("ok") is not True or "countersign preflight line" not in str(reply.get("first_line")):
+        report.error = f"the codex probe did not read the file or follow its schema: {res.text[:300]!r}"
+        log(f"  {report.error}")
+        return ["codex structured output"]
+    log("  codex read the checkout, followed the schema and changed nothing")
+    return []
 
 
 def _safe(fn, *args, **kwargs) -> AgentResult:
@@ -3678,6 +3733,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                    help=f"reasoning effort of the gemini reviewer (default "
                         f"{agy_client.DEFAULT_EFFORT}). Default also settable as "
                         "countersign.gemini_effort")
+    p.add_argument("--codex-cli", help="explicit path to the Codex CLI (codex)")
+    p.add_argument("--codex-model", metavar="MODEL", default=None,
+                   help="model Codex runs in any role. Default: the Codex default (your own "
+                        "~/.codex/config.toml is not read by countersign's calls). Also "
+                        "settable as countersign.codex_model")
+    p.add_argument("--codex-effort", metavar="EFFORT", default=None,
+                   help="reasoning effort for Codex, passed on as it is. Also settable as "
+                        "countersign.codex_effort")
     p.add_argument("--check", metavar='"<repo>:<cmd> | <cmd>"', action="append",
                    default=[],
                    help="with --implementer glm: a command run in the delegate "
@@ -3871,7 +3934,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             stage = "review"
         no_agent_op = bool(args.end_review or args.record_implement or args.apply_impl)
-        cli_paths = {"claude": args.claude_cli, "gemini": args.agy_cli, "glm": args.zcode_cli}
+        cli_paths = {"claude": args.claude_cli, "gemini": args.agy_cli, "glm": args.zcode_cli,
+                     "codex": args.codex_cli}
         checks = providers.HookChecks(sys.modules[__name__], cli_paths)
         priority = selection.configured_priority(section)
 
@@ -3997,6 +4061,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             drafter=drafter_backend,
             gemini_model=(None if gemini_model == agy_client.AUTO_MODEL else gemini_model),
             gemini_effort=gemini_effort,
+            codex_model=str(args.codex_model or section.get("codex_model") or "").strip() or None,
+            codex_effort=str(args.codex_effort or section.get("codex_effort") or "").strip() or None,
             stage=stage,
             step=bool(args.step and not args.auto_loop),
             continue_review=bool(args.continue_review),
@@ -4128,6 +4194,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             finally:
                 if plan_lock != "dry-run":
                     Path(plan_lock).unlink(missing_ok=True)
+        except OrchestratorError as e:
+            report.error = report.error or str(e)     # the host reads only the report
+            raise
         except KeyboardInterrupt:
             report.outcome = "interrupted"
             report.error = ("run was interrupted (signal/kill) before finishing; "

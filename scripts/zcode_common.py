@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -98,6 +99,26 @@ def _run(cmd: list[str], *, timeout: int, cwd: Path, env_extra: dict, stdin_text
     finally:
         _stop.set()
         _beater.join(timeout=1)
+
+
+def kill_group(proc) -> None:
+    """Kill a process started with start_new_session, and its children."""
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def kill_tree(proc) -> None:
+    """kill_group, then collect what a caller of communicate() left behind."""
+    kill_group(proc)
+    try:
+        proc.communicate(timeout=5)
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        pass
 
 
 # --------------------------------------------------------------------------
