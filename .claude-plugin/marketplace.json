@@ -8,7 +8,7 @@
     {
       "name": "countersign",
       "source": "./",
-      "description": "Dual-agent consensus on planning docs: ZCode (GLM) reviews, headless Claude revises, loops until consensus."
+      "description": "Plan review by a second AI provider, role-routed implementation and deliberative audit. Claude, Codex, Gemini and GLM can each take any role, from Claude Code, Codex or Antigravity. Every stage is opt-in; nobody audits their own work."
     }
   ]
 }

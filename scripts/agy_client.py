@@ -43,13 +43,11 @@ there is no sign-in at all.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
-import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
@@ -71,7 +69,6 @@ from zcode_common import (  # noqa: E402
     _loads_cli_json,
     _looks_rate_limited,
     _run,
-    log,
 )
 
 from workspaces import (  # noqa: E402,F401  (re-exported: the git helpers and base classes)

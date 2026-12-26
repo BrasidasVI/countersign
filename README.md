@@ -1,92 +1,150 @@
 # countersign
 
-A Claude Code plugin (with host-agnostic engine roles ready for future
-Antigravity CLI invocation) for **Conductor-supervised opt-in plan review,
-role-routed implementation, and deliberative audit** across Gemini (via
-headless Antigravity CLI `agy -p`), Claude Code (`claude -p`), and GLM (via
-headless ZCode CLI).
+One AI drafts, a different one reviews. Countersign gets a second provider to
+review your plans, and, when you ask for it, to implement them or to audit the
+implementation. It works from **Claude Code**, **Codex** and **Antigravity**,
+and Claude, Codex, Gemini and GLM can each take any role. It runs the CLIs you
+are already signed in to, on your subscription plans.
 
-Three strictly **opt-in stages** — nothing chains silently:
+> Codex support is tested against a stub and has not yet been verified live. If you have a Codex plan, `python3
+> tests/live_codex.py` checks it in a few small turns and prints a report
+> without personal data.
 
-- **Stage 1 — Review (`/countersign` or explicit review request).**
-  Gemini via headless Antigravity CLI (`agy -p`) reviews the plan by default
-  (GLM or Claude selectable); headless Claude revises. After **every round**,
-  control returns to the invoking session (**Conductor**, `--step`), which
-  weighs whether the review is catching substantive issues or digressing into
-  nitpicking, forwards its decision-making to the user (valuable findings
-  caught when continuing; a short bullet list of nit types when ending early),
-  and can end review early (`--end-review`).
-- **Stage 2 — Implement (`--stage implement`, explicit request only).**
-  Defaults to the **Drafter** (the agent that wrote the plan — Claude Code by
-  default). To route implementation to another model or to the reviewer, name
-  the model (`gemini`, `glm`, `claude`), company/tool (`google`, `antigravity`,
-  `agy`, `z.ai`, `zcode`, `anthropic`), or role (`reviewer`, `drafter`).
-  Gemini and GLM run in isolated git worktrees (leaving your checkout untouched
-  until applied or committed by a clean audit).
-- **Stage 3 — Audit (`--stage audit`, explicit request only).**
-  Who audits is determined strictly by **who implemented** — **hard rule: the
-  implementer can never also be the auditor** (`claude` implemented → reviewer
-  audits; `gemini`/`glm` implemented → `claude` audits). Four phases run
-  non-blockingly once requested (escalating only on product decisions,
-  deadlocks, disputes, or major findings):
-  1. **Report** findings read-only (`audit-findings-vNN.json`),
-  2. **Deliberate** between auditor and implementer to consensus on the fix
-     (`audit-fix-plan.json`),
-  3. **Auditor applies ONLY the agreed fix** in an isolated/snapshotted
-     worktree (`audit-fix-vNN.patch`),
-  4. **Implementer checks the fix** read-only (resuming its session when
-     available) to confirm agreement and record `lessons_learned`
-     (`audit-lessons.json`). On agreement, the engine applies the verified diff
-     and **auto-commits** on the feature branch (`countersign: verified`
-     trailer, never on `main`/`master`, never pushing; `--no-commit` opts out).
-- **delegate skill — spend GLM's tokens, keep Claude's judgment.** Hand a
-  well-specified implementation task to GLM through the headless ZCode CLI
-  (see [Delegate](#delegate)).
+Three stages, each strictly **opt-in**:
 
+- **1. Review** (`/countersign`, or ask for a review). Another provider reviews
+  the plan and the drafter revises it, round by round. After **every round** the
+  session you are in (the *conductor*) weighs whether the review still finds
+  real issues, tells you why it goes on, or ends it when only nitpicks are left.
+- **2. Implement** (ask for it). The drafter implements, unless you name a
+  provider (`claude`, `codex`, `gemini`, `glm`), a company or tool (`openai`,
+  `google`, `antigravity`, `anthropic`, `z.ai`) or a role (`reviewer`). Codex,
+  Gemini and GLM work in isolated git worktrees.
+- **3. Audit** (ask for it). **Never by the implementer**, nor by a provider of
+  the same family:
+  1. the auditor **reports** findings, read-only (`audit-findings-vNN.json`);
+  2. both **deliberate** to an agreed fix (`audit-fix-plan.json`);
+  3. the **auditor applies only that fix**, in an isolated worktree
+     (`audit-fix-vNN.patch`);
+  4. the **implementer checks it** and records `lessons_learned`
+     (`audit-lessons.json`). If it agrees, the engine applies the result and
+     **commits** on the feature branch (never on `main` or `master`, never
+     pushed; `--no-commit` opts out).
+
+Product and direction decisions always come back to you in chat. `git push` is
+never automated.
+
+There is also the **delegate** skill, which hands a well-specified task to GLM
+(see [Delegate](#delegate)).
+
+## Providers
+
+"Hooked up" means the CLI is installed and signed in. Checking costs nothing.
+
+| Provider | CLI | Sign in | Works in | Notes |
+|---|---|---|---|---|
+| `claude` | [Claude Code](https://claude.ai/code) (`claude`) | run `claude` once | your repository | |
+| `codex` | [Codex CLI](https://developers.openai.com/codex/cli) (`codex`) | `codex login` | isolated checkouts, Codex's own sandbox | not on Windows yet; not yet verified live |
+| `gemini` | [Antigravity CLI](https://antigravity.google) (`agy`) | run `agy` once | isolated checkouts, a tool guard | not on Windows yet |
+| `glm` | [ZCode](https://z.ai) (its bundled headless CLI) and `node` | `zcode login` | your repository for reviews, worktrees for edits | see [ZCode](#zcode-headless-config-handled-automatically) |
+
+**Who reviews.** There is no built-in favourite. The first of these that
+applies:
+
+1. the reviewer you name (`--reviewer codex`);
+2. the reviewer of the review in progress;
+3. your fixed reviewer, `countersign.reviewer`;
+4. your order of preference, `countersign.reviewer_priority`;
+5. what is hooked up besides the drafter: with one other provider the roles are
+   clear and nobody asks; with more, you are asked.
+
+With three or more providers you can save an order once. A lower one takes over
+**only when the preferred one has reached its usage limit**, in a fresh session
+with the objections so far, and you are told. A reviewer you named, or fixed, is
+never replaced.
+
+```bash
+python3 scripts/countersign_loop.py --set-reviewer-priority gemini,codex,glm
+python3 scripts/countersign_loop.py --set-reviewer codex      # one fixed reviewer
 ```
-Three opt-in stages (nothing chains unless requested):
 
-  Plan (authored by Drafter, default Claude Code)
-    |
-    +--> [if Review requested]     Stage 1: Review (--stage review --step)
-    |                              Reviewer (Gemini/agy) <-> Drafter
-    |                              Conductor checks in EVERY round:
-    |                                continue (forward catches) | end early (nit bullets)
-    |
-    +--> [if Implement requested]  Stage 2: Implement (--stage implement)
-    |                              Default = Drafter; or named model/company/role
-    |                              (claude | gemini | glm | reviewer) -> impl-state.json
-    |
-    +--> [if Audit requested]      Stage 3: Audit (--stage audit; Auditor != Implementer)
-                                   A. Report findings (read-only)
-                                   B. Deliberate to fix consensus (audit-fix-plan.json)
-                                   C. Auditor applies agreed fix (isolated/snapshotted worktree)
-                                   D. Implementer checks fix & records lessons_learned
-                                   -> auto-commit on feature branch (never main/master; you push)
+or just ask your session to save it. Both are kept in
+`~/.countersign/config.json`:
+
+```json
+{"countersign": {"reviewer_priority": ["gemini", "codex", "glm"],
+                 "codex_model": "...", "codex_effort": "high"}}
 ```
 
-Product/direction decisions always escalate to you in chat; `git push` is never
-automated.
+**Codex settings.** Countersign's calls do not read your `~/.codex/config.toml`,
+so that your MCP servers and rules stay out of a review. Set a model or effort
+with `--codex-model` and `--codex-effort`, or as above; otherwise Codex uses its
+default.
+
+**API keys in your shell are not used.** Codex would bill `CODEX_API_KEY` if it
+were set, whatever you are signed in to. Countersign therefore removes
+`OPENAI_API_KEY`, `CODEX_API_KEY`, `OPENAI_BASE_URL`, `OPENAI_ORG_ID` and
+`OPENAI_PROJECT_ID` from the environment of its Codex calls (and the Gemini
+equivalents from `agy`'s). To use an API key with Codex on purpose, sign in with
+it: `codex login --with-api-key`.
+
+**What isolation covers.** Codex and Gemini review a checkout that is read-only
+on disk, and every call is compared with a snapshot: one that changed anything
+is void. Codex's read-only sandbox stops writes and network access, but do not
+assume it stops Codex from *reading* files outside the checkout.
+
+**Windows:** Claude and GLM roles work. Codex and Gemini roles need Linux or
+macOS for now, because their isolation relies on POSIX file permissions.
 
 ## Install
 
-Requires: Claude Code (claude CLI logged in), the ZCode desktop app (for
-its bundled headless CLI, logged in through `zcode login`), node,
-python 3.9+.
+Requires python 3.9+, git, and at least two providers from the table above.
 
-```bash
-# from a Claude Code session:
+**Claude Code**, from a session:
+
+```
 /plugin marketplace add BrasidasVI/countersign
 /plugin install countersign@countersign
 ```
 
-(For local development, point the marketplace at your clone instead:
-`/plugin marketplace add /path/to/countersign`.)
+**Codex**:
 
-First use on a device: `/countersign` runs a one-time preflight (two tiny
-claude calls + one tiny zcode call) that verifies both CLIs. After that the
-plugin works in any repo on the device — repo sets are resolved per plan,
-not per device (see [Multiple projects on one device](#multiple-projects-on-one-device)).
+```bash
+codex plugin marketplace add BrasidasVI/countersign
+codex plugin add countersign@countersign
+```
+
+Codex runs commands in a sandbox without network. The engine has to run outside
+it, so Codex asks you to approve each engine command. Do not switch the sandbox
+off globally.
+
+**Antigravity**, from a clone:
+
+```bash
+git clone https://github.com/BrasidasVI/countersign
+agy plugin install ./countersign
+```
+
+**Without a plugin** (Codex, Antigravity): clone the repository and link the
+skill, which finds the engine through the link:
+
+```bash
+mkdir -p ~/.agents/skills
+ln -s "$PWD/countersign/skills/countersign" ~/.agents/skills/countersign
+```
+
+For local development, point the marketplace at your clone:
+`/plugin marketplace add /path/to/countersign`.
+
+Then, in any git repository, ask your session to review a plan with countersign
+(in Claude Code: `/countersign docs/plans/foo.md`). The first use of a provider
+runs a preflight of a few tiny calls. It is repeated only for a new version of
+the CLI or from another host. Repositories are resolved per plan, not per device
+(see [Multiple projects on one device](#multiple-projects-on-one-device)).
+
+If something reports `host-sandbox-blocked`, the engine ran inside the host's
+sandbox: approve running it outside. On Linux without Codex as the host, it means
+that the system forbids the unprivileged namespaces Codex's own sandbox needs.
 
 ### ZCode headless config (handled automatically)
 
@@ -171,35 +229,30 @@ without os-encrypted credentials (pre-3.18.2) skip all of this.
 
 ## Use
 
-**Implement flow (skill):** discuss a change in a normal session, then say
-"implement this using countersign". The session writes the intent doc
-(`.countersign/intent-<slug>.md` next to your work), runs the consensus
-loop, implements on a feature branch, and runs verify — which reviews the
-full working-tree diff (merge-base with the default branch through the
-working tree, uncommitted and untracked changes included) against the
-agreed intent. Blocking objections loop through a headless fixer (default
-3 rounds); minors never block and are carried into the commit message. On
-a clean review the ENGINE commits each touched repo — as your git
-identity, no agent attribution, with a `countersign: verified` trailer.
-(With `--implementer glm` the commit takes exactly the paths the delegate
-run applied; your own unrelated edits, staged or not, stay uncommitted.)
-Push stays yours.
+**Ask in plain words.** "Review this plan with countersign", "implement it",
+"have Codex audit it". The skill runs only the stages you asked for. An audit
+covers the whole change on the feature branch, uncommitted and untracked files
+included, against the agreed plan. Commits are made as your git identity,
+without agent attribution. Your own unrelated edits are left alone. Push stays
+yours.
 
-**Plan mode (command):** work on a plan in a normal conversation — draft
+**Claude Code command:** work on a plan in a normal conversation — draft
 it, paste it, or point at an existing doc. Then:
 
 ```
 /countersign docs/plans/foo.md
 ```
 
-Optional flags (plan mode; the skill needs none — the engine resolves
+Optional flags (none is needed — the engine resolves
 repos and rules itself):
 
-- `--implement` — after consensus, claude implements the plan (acceptEdits)
-  in the repos the agents identified. Refuses to touch a repo on
+- `--reviewer NAME` — who reviews this plan (see [Providers](#providers)).
+- `--implement` — after consensus, the implementer (the drafter unless
+  `--implementer` names another) implements the plan in the repos the agents
+  identified. Refuses to touch a repo on
   main/master; changes stay uncommitted.
-- `--implementer glm` — with `--implement`: GLM implements in delegate
-  worktrees instead of claude (see [Delegate](#delegate)).
+- `--implementer NAME` — who implements. GLM does it in delegate worktrees (see
+  [Delegate](#delegate)), Codex and Gemini in isolated ones.
 - `--iterations N` — raise the per-invocation review cap (default 5; verify
   rounds default 3). The engine's own flag is `--max-iterations`.
 - `--link-repo <path>` — review against exactly these repos for this run;
@@ -210,7 +263,7 @@ repos and rules itself):
 - `--strategy fresh|chained` — reviewer session policy (default `chained`).
   Chained: the reviewer resumes its own session every round — within a run
   and across re-runs — keeping prior rounds' context, which cuts per-round
-  zcode token spend and lets it verify its earlier objections were resolved.
+  token spend and lets it verify its earlier objections were resolved.
   `fresh` re-reviews independently each round (no anchoring on its own prior
   verdicts, at the cost of re-deriving everything every iteration).
 
@@ -218,9 +271,9 @@ repos and rules itself):
 
 1. The session writes a **context brief** (intent, constraints, decisions
    already made in-chat, out of scope) next to the plan — this is how the
-   reviewer inherits your conversation's intent. The revising claude gets
-   the fuller picture by forking the conversation that invoked the run —
-   automatic and derived, not a flag: the engine command embeds a nonce that
+   reviewer inherits your conversation's intent. With Claude Code as the host,
+   the revising claude gets the fuller picture by forking the conversation that
+   invoked the run — automatic and derived, not a flag: the engine command embeds a nonce that
    identifies exactly which chat triggered it, so re-triggering from the
    same chat reuses its context, and starting a new chat is the one way to
    reset it. (Stale context can therefore only come from staying in an old
@@ -234,9 +287,9 @@ repos and rules itself):
    by default the one repo the plan lives in. The agents see those and
    nothing else; repos from other projects are never linked or mentioned.
 3. The loop runs, streaming progress (with a heartbeat) into the command
-   output. Each iteration: GLM reviews → verdict parsed → blocking/minor
-   objections (each with a concrete suggested fix) go to the revising
-   claude → revised plan written in place (snapshots in
+   output. Each iteration: the reviewer reviews → verdict parsed → blocking/minor
+   objections (each with a concrete suggested fix) go to the drafter
+   → revised plan written in place (snapshots in
    `<plan-dir>/.countersign/<plan>-history/`). Consensus requires a review
    with zero objections of any severity: an approve-with-suggestions verdict
    gets one more revise round instead of ending the loop.
@@ -248,10 +301,12 @@ repos and rules itself):
 5. On consensus you get the final plan plus a summary of what changed and
    why, straight from the session that knows the intent.
 
-### Usage limits (Claude Pro / z.ai 5h + weekly windows)
+### Usage limits (5-hour and weekly plan windows)
 
+- A saved order of preference moves on to the next reviewer when one is at its
+  limit (see [Providers](#providers)).
 - The chained reviewer (default, `--strategy chained`) is the main lever on
-  zcode spend: each round resumes the reviewer's own session instead of
+  the reviewer's spend: each round resumes the reviewer's own session instead of
   re-reading and re-deriving the plan from scratch, including on re-runs
   after decisions or rate limits.
 - The drafter/fixer fork-vs-fresh choice is also automatic (`--fork-policy
@@ -263,7 +318,8 @@ repos and rules itself):
 - A pre-run cost estimate is logged before the loop starts; per-agent token
   totals are reported in the final summary.
 - Rate/quota hits back off exponentially (`--max-retries`, default 2;
-  `--retry-base-delay`, default 30 seconds, doubling each retry); a spent
+  `--retry-base-delay`, default 30 seconds, doubling each retry). Codex and
+  Gemini get one retry at most, since their limits are windows of hours. A spent
   window exits `rate-limited` with all state persisted (plan snapshots,
   reviews, sessions) — re-running later continues from the last iteration
   instead of re-spending the earlier ones.
@@ -382,7 +438,7 @@ Repo sets are per project, never per device. Resolution order:
    }
    ```
 
-   A `--repos` on a project that's already known is a deliberate one-off
+   A `--link-repo` on a project that's already known is a deliberate one-off
    override (e.g. narrow a backend-only plan) and does not rewrite the saved
    entry.
 3. **Safety net:** if the plan's own repository ends up absent from the
@@ -409,8 +465,13 @@ the built-ins.
 | `commands/countersign.md` | The `/countersign` command: opt-in stepped plan review with per-round Conductor check-in. |
 | `scripts/countersign_loop.py` | The engine CLI: role resolution, agent invocation, retries/rate limits, lock/signal handling, and stage dispatch. |
 | `scripts/pipeline_roles.py` | Role & target alias resolver (`drafter`, `reviewer`, model/company names), hard no-self-audit check, state persistence (`review-state.json`, `impl-state.json`, `audit-state.json`, `audit-lessons.json`), and deliberative audit prompts/parsers. |
-| `scripts/pipeline_stages.py` | Stepped Conductor review, role-routed implementation (incl. Gemini isolated worktrees), and 4-phase deliberative audit. |
-| `scripts/agy_client.py` | Headless Antigravity CLI (`agy -p`) adapter: catalog/model resolution, quota tracking, read-only `ReviewWorkspace`, isolated `WriteWorkspace`, and structured output schemas. |
+| `scripts/pipeline_stages.py` | Stepped Conductor review, role-routed implementation, and 4-phase deliberative audit. |
+| `scripts/providers.py` | One adapter per CLI: finding it, sign-in check, read-only and editing calls, cleanup. The stages never test for a provider's name. |
+| `scripts/selection.py` | Who reviews and who audits: named, in progress, saved, implied or asked; and the priority order on usage limits. |
+| `scripts/workspaces.py`, `scripts/schemas.py` | The isolated read-only and writable checkouts; the reply schemas. |
+| `scripts/codex_client.py` | Headless Codex (`codex exec`): command line, JSON Lines, strict schemas, failures and reset times. |
+| `.claude-plugin/`, `.antigravity-plugin/` | Plugin manifests. Codex reads the Claude Code one. |
+| `scripts/agy_client.py` | Headless Antigravity CLI (`agy -p`) adapter: catalog/model resolution, quota tracking, and the guard installed in its checkouts. |
 | `scripts/agy_readonly_guard.py` | `PreToolUse` allowlist guard for `agy` (`--mode readonly` for reviews/audits; `--mode write` for worktree-confined edits blocking `.git`, `.agents`, `.gemini`, secrets, and `run_command`). |
 | `scripts/zcode_common.py` | Shared ZCode-CLI helper layer (resolver, provider env, healing, model/effort descriptors, rate-limit markers, heartbeat-wrapped subprocess run, JSON/usage extraction) used by the engine and the delegate runner. |
 | `scripts/delegate.py` | The delegate runner: one GLM task per isolated worktree, git shim, model/effort under lock, z.ai quota pre-check, one JSON line. |
@@ -418,13 +479,15 @@ the built-ins.
 | `tests/test_role_routing.py` | Unit tests for role/company/model alias resolution, hard no-self-audit enforcement, Conductor briefs, and deliberation/fix-check parsers (zero model spend): `python3 tests/test_role_routing.py` |
 | `tests/run_pipeline_e2e.py` | End-to-end tests for stepped Conductor review, Gemini isolated implementer, 4-phase deliberative audit (both directions + dispute + self-audit refusal), and `--drafter gemini` host portability (zero model spend): `python3 tests/run_pipeline_e2e.py` |
 | `tests/test_agy_hook.py`, `tests/test_agy_client.py`, `tests/run_gemini_e2e.py` | Unit & E2E suites for the Antigravity CLI guard (readonly + write modes), client, and Gemini reviewer (zero model spend). |
+| `tests/run_providers_e2e.py`, `tests/test_codex_client.py` | Every ordered pair of Claude, Codex and Gemini through review, implement and audit; provider choice, priority, preflight; the Codex client (zero model spend). |
+| `tests/live_codex.py` | Opt-in live check of Codex. Needs a signed-in Codex CLI and spends a few small turns. |
 | `tests/run_delegate_e2e.py` | Delegate runner e2e test with a stub ZCode (zero model spend): `python3 tests/run_delegate_e2e.py` |
 | `tests/run_e2e.py` | End-to-end engine test with stub agents (zero model spend): `python3 tests/run_e2e.py` |
 | `tests/test_zcode_keyring_launch.py` | Unit tests for the os-keyring launch-dir shim against a fake app layout incl. a format-true asar (zero model spend): `python3 tests/test_zcode_keyring_launch.py` |
 | `tests/test_zcode_catalog.py` | Unit tests for the provider-catalog resolution (highest revision wins, ties and unreadable copies, endpoint scoping, the env pin) and the rule resolution that mirrors the CLI (zero model spend): `python3 tests/test_zcode_catalog.py` |
-| `tests/stub_claude.py`, `tests/stub_zcode.py`, `tests/stub_agy.py` | Fake `claude`, `zcode`, and `agy` CLIs used by the zero-spend E2E harnesses. |
+| `tests/stub_claude.py`, `tests/stub_codex.py`, `tests/stub_zcode.py`, `tests/stub_agy.py` | Fake `claude`, `codex`, `zcode`, and `agy` CLIs used by the zero-spend E2E harnesses. |
 | `examples/` | Two miniature plans for a health endpoint: `mini-plan.md` deploys straight to production with no new tests, `mini-plan2.md` adds a pricing decision only the human can make. |
-| `docs/plans/` | Design docs: `countersign-skill.md`, `glm-delegate.md`, `gemini-reviewer.md`, and `conductor-and-role-pipeline.md`. |
+| `docs/plans/` | Design docs: `countersign-skill.md`, `glm-delegate.md`, `gemini-reviewer.md`, `conductor-and-role-pipeline.md`, and `codex-backend.md`. |
 | `docs/zai-support-report-2026-10-19.md` | Support report to z.ai on the headless CLI's `project_token_login_failed` login failure. |
 
 ## Migrating from the terminal launcher (v0.1)

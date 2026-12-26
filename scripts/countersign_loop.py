@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""countersign_loop - the dual-agent consensus engine behind the /countersign
-Claude Code plugin.
+"""countersign_loop - the multi-provider engine behind the countersign plugin.
 
-Role division:
-  - The INTERACTIVE Claude Code session (the human's chat) is the drafter of
-    record: it holds the conversation context and owns the plan document.
-  - This engine runs the consensus loop headlessly: ZCode (GLM) reviews the
-    plan; a headless claude session applies each revision round; repeat until
-    the reviewer approves or --max-iterations is hit.
-  - The plugin command (commands/countersign.md) is the glue: it tells the
-    interactive Claude how to prepare inputs (plan file + context brief) and
-    how to mediate this engine's exit states back into the conversation.
+Roles, not products:
+  - The INTERACTIVE session (Claude Code, Codex or Antigravity) is the
+    conductor: it holds the conversation context and owns the plan document.
+  - This engine runs the stages headlessly. Claude, Codex, Gemini and GLM can
+    each draft, review, implement or audit; scripts/providers.py has one
+    adapter per CLI, and no stage tests for a provider's name.
+  - skills/countersign/SKILL.md is the glue: it tells the interactive session
+    how to prepare inputs (plan file + context brief) and how to mediate this
+    engine's exit states back into the conversation.
 
 Input contract: the plan document ALREADY EXISTS on disk (the interactive
 session wrote it). This engine never drafts from scratch.
@@ -27,21 +26,19 @@ main/master before any staging, never pushing. Reviewer seeding is per
 stage: verify resumes its own verify-review-iter-* sessions, never the
 consensus stage's review-iter-* ones.
 
-Reviewer choice (0.12.0): who reviews is a setting - `--reviewer` or
-countersign.reviewer in ~/.countersign/config.json, gemini (default), glm
-(ZCode path) or claude, and `--verify-reviewer` for the diff review.
-The gemini backend runs Gemini through the unmodified Antigravity CLI (agy)
-headlessly as a full agent that reads a private read-only checkout of the
-repos: a PreToolUse hook allows a read-only tool allowlist and denies
-everything else, the mode and permissions are pinned per call, and the
-engine snapshots the checkouts around every call and refuses a round that
-changed anything (scripts/agy_client.py, scripts/agy_readonly_guard.py).
+Reviewer choice (0.14.0): there is no built-in default. In order: --reviewer;
+the reviewer of the review in progress; countersign.reviewer;
+countersign.reviewer_priority; the only other provider hooked up. With several
+and nothing said, the engine stops with exit 9 and the chat asks. A lower
+priority takes over only on a usage limit (scripts/selection.py).
+Codex and Gemini read a private read-only checkout of the repos, and a call
+that changed anything in it is void (scripts/workspaces.py).
 
 Invocation (what the plugin command runs):
   python3 countersign_loop.py PLAN.md \
       --link-repo <backend> --link-repo <frontend> \
       [--context-brief brief.md] [--decisions decisions.json] \
-      [--fork-session-id <sid>] [--implement] [--max-iterations N] ...
+      [--reviewer NAME] [--fork-session-id <sid>] [--implement] [--max-iterations N] ...
 
 Output contract (stable, machine-read by the plugin command):
   - stdout: exactly ONE compact JSON line, the RunReport, on every exit path.
@@ -49,7 +46,10 @@ Output contract (stable, machine-read by the plugin command):
   - exit codes: 0 consensus | 2 error/rate-limited | 3 no-consensus |
     4 blocked-on-human (questions need answers -> --decisions) |
     5 blocked-on-branch (implement target on main/master; nothing edited) |
-    6 verify-no-consensus (--verify: blocking diff objections remain).
+    6 verify-no-consensus (--verify: blocking diff objections remain) |
+    7 awaiting-conductor (--step: one round done) |
+    8 audit deliberation without agreement |
+    9 needs-provider-choice (ask the user, re-run with --reviewer/--auditor).
   - a revise reply that is a fraction of the plan's size is treated as a
     truncated output turn: one re-ask, then outcome "revise-truncated" with
     the plan file left untouched at its last good state.
@@ -66,9 +66,10 @@ Human-in-the-loop surfaces (all mediated by the interactive session):
     <history>/settled-decisions.json and merge with the --decisions file
     (same question in both: the file's answer wins).
   - Branch safety: implement passes refuse main/master before any edit.
-  - Git: nothing is ever committed or pushed by this engine.
+  - Git: nothing is ever pushed. Only a clean --verify or an agreed audit
+    commits, on a feature branch, and --no-commit turns that off.
 
-Usage limits (Claude Pro / z.ai 5h+weekly windows):
+Usage limits (5-hour and weekly plan windows):
   - per-call rate/quota detection with exponential backoff (--max-retries);
     an un-clearable limit exits outcome="rate-limited" with the run's state
     persisted (plan snapshots + sessions in <history>) so a later re-run

@@ -5,7 +5,7 @@ description: Hand a well-specified implementation task to GLM through the headle
 
 # delegate - outsource implementation to GLM, keep the judgment
 
-You (the Claude session) write the brief and review the result. GLM
+You, the interactive session, write the brief and review the result. GLM
 implements it in an isolated git worktree; nothing touches the caller's
 tree until you run `apply` after review. The runner is
 `${CLAUDE_PLUGIN_ROOT}/scripts/delegate.py` (resolve relative to this

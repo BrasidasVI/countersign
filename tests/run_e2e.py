@@ -255,6 +255,7 @@ with tempfile.TemporaryDirectory(prefix="cs-e2e-") as td:
                     CS_STUB_STATE_DIR=str(STATE_DIR))
         cmdP = [PY, str(ENGINE), str(planP),
                 "--claude-cli", str(STUB_CLAUDE), "--zcode-cli", str(STUB_ZCODE),
+                "--reviewer", "glm",
                 "--heartbeat", "0", "--max-retries", "0", "--no-fork",
                 "--link-repo", str(repoA), "--link-repo", str(repoB)]
         proc = subprocess.Popen(cmdP, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

@@ -1,5 +1,5 @@
 {
   "name": "countersign",
-  "description": "Conductor-supervised opt-in plan review (per-round progress check-in), role-routed implementation (Claude, Gemini via Antigravity CLI, or GLM), and 4-phase deliberative audit (report -> deliberate -> auditor fixes -> implementer checks & learns -> auto-commit). Hard no-self-audit rule.",
-  "version": "0.13.0"
+  "description": "Plan review by a second AI provider, role-routed implementation and deliberative audit. Claude, Codex, Gemini and GLM can each take any role, from Claude Code, Codex or Antigravity. Every stage is opt-in; nobody audits their own work.",
+  "version": "0.14.0"
 }

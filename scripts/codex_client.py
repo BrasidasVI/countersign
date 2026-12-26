@@ -371,6 +371,8 @@ def call_codex(prompt: str, *, cmd: list, workspace: Path, sandbox: str,
         t = reset_time(detail)
         res.reset_at = t.isoformat(timespec="seconds") if t else None
     advice = ADVICE.get(res.failure)
+    if res.failure == "signed-out" and "CODEX_API_KEY" in detail:
+        detail = "not logged in"      # its other suggestion never reaches it from here
     res.stderr = (f"{advice}: {detail}" if advice else detail)[:2000]
     return res
 

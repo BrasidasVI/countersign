@@ -1,6 +1,6 @@
 # Plan: Codex as an equal provider, from any harness
 
-**Status:** approved after three review rounds, not implemented. Written 2026-12-26 against `main`, including the `agy` 1.6.3 changes. Revised after review rounds 1 and 2. Code is referenced by function name, because line numbers go stale.
+**Status:** implemented on `feature/codex-backend` (0.14.0). Not yet verified with a signed-in Codex (§9.3). Written 2026-12-26 against `main`, including the `agy` 1.6.3 changes. Revised after review rounds 1 and 2. Code is referenced by function name, because line numbers go stale.
 
 ## 1. Goal
 
@@ -441,7 +441,15 @@ Record the version tested as the measured version (0.180.0 is current).
 - **Sandbox cannot start:** `bwrap: No permissions to create a new namespace`.
 - **Sandbox working:** a write is refused with `Read-only file system`. `CODEX_SANDBOX_NETWORK_DISABLED=1` is set inside it. `CODEX_SANDBOX` was not set on Linux.
 - **Plugin:** Codex installs the repository's existing `.claude-plugin` marketplace unchanged, including the skills and scripts. No Codex manifest is needed to install.
-- **Not yet checked:** the Antigravity install, and Claude Code loading any new manifest. Both move to phase 3, when a manifest exists to test.
+- **Manifests (checked in phase 3, in containers):** `agy` validates and installs both skills and the scripts with `.antigravity-plugin/plugin.json`. Claude Code still validates, installs and lists the plugin. Codex needs no manifest of its own.
+
+### 9.2.1 Notes from the implementation
+
+- **Paths (§7.3).** `agy` is also looked for at `~/.local/bin/agy`, its installer's location, and ZCode in its usual install folders. Neither is necessarily on `PATH`.
+- **Workspace state file (§5.3).** It is kept beside the workspaces, in `wt-state/`, so it is never part of a snapshot.
+- **Unfinished implementations.** A failed implementation pass can no longer be applied or audited.
+- **Ignored artifacts.** Audits failed in a repository that git-ignores `.countersign/`, such as this one. Fixed.
+- **Not checked:** the skill being followed by an interactive Codex or Antigravity session.
 
 ### 9.3 Live check by a signed-in user
 
