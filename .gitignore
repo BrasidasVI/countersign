@@ -7,3 +7,7 @@ __pycache__/
 
 # ZCode CLI session artifacts (plan-mode snapshots)
 .zcode/
+
+# Review history and context briefs: local working files that can hold
+# personal paths and conversation details. Only the plan itself is committed.
+.countersign/

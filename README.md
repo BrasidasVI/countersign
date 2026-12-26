@@ -364,7 +364,7 @@ Repo sets are per project, never per device. Resolution order:
    frontend pair), declare the set once:
 
    ```
-   /countersign plan.md --link-repo ~/Documents/ladderly_backend --link-repo ~/Documents/ladderly_frontend
+   /countersign plan.md --link-repo ~/code/shop_backend --link-repo ~/code/shop_frontend
    ```
 
    The set is saved to `~/.countersign/config.json` and matched by
@@ -375,8 +375,8 @@ Repo sets are per project, never per device. Resolution order:
    ```json
    {
      "projects": {
-       "ladderly": {
-         "repos": ["~/Documents/ladderly_backend", "~/Documents/ladderly_frontend"]
+       "shop": {
+         "repos": ["~/code/shop_backend", "~/code/shop_frontend"]
        }
      }
    }
@@ -399,7 +399,7 @@ those rules are added to the built-in invariants (test-coverage rationale,
 no direct production rollout, no unverified repo assumptions) and
 violations are always blocking. `--review-rules <file>` names a rules file
 explicitly; `--replace-default-rules` uses it alone instead of on top of
-the built-ins. See the Ladderly backend repo for an example.
+the built-ins.
 
 ## Repo layout
 

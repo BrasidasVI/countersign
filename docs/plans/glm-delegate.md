@@ -10,7 +10,7 @@ The plugin gains a second skill, `delegate`. A script backs it. The script runs 
 
 ## Problem
 
-Measured on 2026-10-22 during the ladderly premium-trial build. Three GLM phases were driven by an ad-hoc shell script.
+Measured on 2026-10-22 during a build on another project. Three GLM phases were driven by an ad-hoc shell script.
 
 - **The saving is real.** One frontend phase was a single GLM turn:
   - about 1.27M tokens in, mostly cached;

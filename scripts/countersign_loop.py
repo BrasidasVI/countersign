@@ -452,7 +452,7 @@ before implementation.
 
 def load_review_rules(path: Optional[str], replace_defaults: bool = False) -> str:
     """Rules from --review-rules ADD to the built-in invariants by default, so a \
-    project checklist (e.g. a Ladderly one) layers on top of them; pass \
+    project checklist (e.g. one for your own app) layers on top of them; pass \
     --replace-default-rules to use the file's rules alone."""
     if not path:
         return DEFAULT_REVIEW_RULES
