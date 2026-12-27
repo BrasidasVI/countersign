@@ -104,14 +104,14 @@ Requires python 3.9+, git, and at least two providers from the table above.
 **Claude Code**, from a session:
 
 ```
-/plugin marketplace add BrasidasVI/countersign
+/plugin marketplace add granthulme/countersign
 /plugin install countersign@countersign
 ```
 
 **Codex**:
 
 ```bash
-codex plugin marketplace add BrasidasVI/countersign
+codex plugin marketplace add granthulme/countersign
 codex plugin add countersign@countersign
 ```
 
@@ -122,7 +122,7 @@ off globally.
 **Antigravity**, from a clone:
 
 ```bash
-git clone https://github.com/BrasidasVI/countersign
+git clone https://github.com/granthulme/countersign
 agy plugin install ./countersign
 ```
 
